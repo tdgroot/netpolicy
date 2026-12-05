@@ -1,0 +1,56 @@
+"""
+Policy results must match the ipaddress reference implementation.
+"""
+
+import ipaddress
+import random
+
+import pytest
+
+from netpolicy import Policy
+
+from reference import dense_dataset, reference_policy
+
+
+def test_format_matches_ipaddress_including_mapped_addresses() -> None:
+    rng = random.Random(2)
+    bases = [
+        ("9.9.9.0", 24, "9.9.9.5"),
+        ("::ffff:9.9.9.0", 120, "::ffff:9.9.9.5"),
+        ("::9.9.9.0", 120, "::9.9.9.5"),
+        ("2001:db8::", 64, "2001:db8::1:0:0:5"),
+        ("::", 0, "::1"),
+        ("0.0.0.0", 0, "255.255.255.255"),
+    ]
+    for ip, cidr, allowed in bases:
+        deny = [(ip, cidr)]
+        allow = [(allowed, 128 if ":" in allowed else 32)]
+        assert Policy(deny=deny, allow=allow).render_excluding() == reference_policy(deny, allow)
+    for _ in range(2_000):
+        value = rng.getrandbits(128) >> rng.choice([0, 16, 32, 80, 96])
+        ip = str(ipaddress.IPv6Address(value))
+        assert Policy(deny=[ip]).render_excluding() == ip
+
+
+@pytest.mark.parametrize("seed", range(1500))
+def test_policy_matches_reference(seed: int) -> None:
+    ips, deny, allow, allowlists = dense_dataset(seed)
+    deny_items = [*ips, *deny]
+    allow_items = [*allow]
+    policy = Policy(deny=deny_items, allow=allow_items)
+    for allowed in allowlists:
+        assert policy.render_excluding(allowed) == reference_policy(deny_items, [*allow_items, *allowed])
+
+
+def test_unaffected_allowlist_returns_same_string() -> None:
+    policy = Policy(deny=["1.2.3.4", "5.6.7.8"])
+    assert policy.render_excluding() == policy.render_excluding(["10.0.0.0/24"])
+    assert policy.render_excluding(["1.2.3.4"]) == "5.6.7.8"
+    assert policy.range_count == 2
+
+
+def test_bare_string_and_pair_inputs() -> None:
+    assert Policy(deny="1.2.3.4").render_excluding() == "1.2.3.4"
+    assert Policy(deny="1.2.3.4,5.6.7.8").render_excluding() == "1.2.3.4,5.6.7.8"
+    assert Policy(deny=("1.2.3.4", 32)).render_excluding() == "1.2.3.4"
+    assert Policy(deny=[], allow=("1.2.3.4", 32)).render_excluding() == ""
