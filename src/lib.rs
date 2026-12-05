@@ -11,7 +11,7 @@ mod addr;
 mod ranges;
 
 use addr::{Parsed, parse_fast, parse_pair_fast, parse_v4};
-use ranges::{Merged, render, splice, write_range};
+use ranges::{Merged, join_into, joined_len, render, splice, write_range};
 
 /// Ranges of both IP versions
 #[derive(Default)]
@@ -27,7 +27,6 @@ impl Ranges {
             Parsed::V6(first, last) => self.v6.push((first, last)),
         }
     }
-
 }
 
 /// Unusual input like netmask notation or scope IDs, and invalid input, goes through ipaddress itself, so
@@ -57,18 +56,6 @@ fn parse_pair(py: Python<'_>, ip: &str, cidr: i64) -> PyResult<Parsed> {
         Some(parsed) => Ok(parsed),
         None => parse(py, &format!("{ip}/{cidr}")),
     }
-}
-
-fn parse_network_item(py: Python<'_>, item: &Bound<'_, PyAny>) -> PyResult<Parsed> {
-    if let Ok(network) = item.extract::<PyBackedStr>() {
-        return parse(py, &network);
-    }
-    if let Ok((ip, cidr)) = item.extract::<(PyBackedStr, i64)>() {
-        return parse_pair(py, &ip, cidr);
-    }
-    Err(PyTypeError::new_err(format!(
-        "expected an IP/network string or an (ip, cidr) pair, got {item:?}"
-    )))
 }
 
 /// Invalid entries that were skipped, each as an (entry, ValueError message) tuple
@@ -122,6 +109,35 @@ fn parse_joined<'py>(
     Ok(())
 }
 
+/// Parses one entry of an iterable: a network string, which may hold comma-separated networks, or an
+/// (ip, cidr) pair. When `skipped` is given, an invalid entry is recorded there as given instead of raising.
+fn parse_entry<'py>(
+    py: Python<'py>,
+    entry: Bound<'py, PyAny>,
+    into: &mut Ranges,
+    skipped: Option<&mut Skipped<'py>>,
+) -> PyResult<()> {
+    if let Some(text) = entry.cast::<PyString>().ok().and_then(|text| text.to_str().ok()) {
+        // Plain IPv4 strings are by far the most common entry, so they come first
+        if let Some(address) = parse_v4(text.as_bytes()) {
+            into.v4.push((address, address));
+            return Ok(());
+        }
+        if memchr::memchr(b',', text.as_bytes()).is_some() {
+            return parse_joined(py, text, into, skipped);
+        }
+        let parsed = parse(py, text);
+        return collect(py, parsed, move || entry, into, skipped);
+    }
+    let parsed = match entry.extract::<(PyBackedStr, i64)>() {
+        Ok((ip, cidr)) => parse_pair(py, &ip, cidr),
+        Err(_) => Err(PyTypeError::new_err(format!(
+            "expected an IP/network string or an (ip, cidr) pair, got {entry:?}"
+        ))),
+    };
+    collect(py, parsed, move || entry, into, skipped)
+}
+
 /// Parses a network, an (ip, cidr) pair, or an iterable of those into ranges. Any string may contain
 /// comma-separated networks. When `skipped` is given, invalid networks are recorded there instead of raising.
 fn parse_networks<'py>(
@@ -138,28 +154,13 @@ fn parse_networks<'py>(
     }
     if let Ok(list) = networks.cast::<PyList>() {
         into.v4.reserve(list.len());
-    }
-    let mut parse_item = |network: Bound<'py, PyAny>| {
-        if let Some(text) = network.cast::<PyString>().ok().and_then(|text| text.to_str().ok()) {
-            // Plain IPv4 strings are by far the most common entry, so they skip the general extraction
-            if let Some(address) = parse_v4(text.as_bytes()) {
-                into.v4.push((address, address));
-                return Ok(());
-            }
-            if memchr::memchr(b',', text.as_bytes()).is_some() {
-                return parse_joined(py, text, into, skipped.as_deref_mut());
-            }
-        }
-        collect(py, parse_network_item(py, &network), move || network, into, skipped.as_deref_mut())
-    };
-    if let Ok(list) = networks.cast::<PyList>() {
-        for network in list.iter() {
-            parse_item(network)?;
+        for entry in list.iter() {
+            parse_entry(py, entry, into, skipped.as_deref_mut())?;
         }
         return Ok(());
     }
-    for network in networks.try_iter()? {
-        parse_item(network?)?;
+    for entry in networks.try_iter()? {
+        parse_entry(py, entry?, into, skipped.as_deref_mut())?;
     }
     Ok(())
 }
@@ -274,18 +275,9 @@ impl Policy {
         let mut replacements = carve_touched(&self.v4, allowed.v4, 0);
         replacements.extend(carve_touched(&self.v6, allowed.v6, self.v4.len()));
         let pieces = splice(self.formatted.bind(py).as_bytes(), &self.offsets, &replacements);
-        let length = pieces.iter().map(|piece| piece.len()).sum::<usize>() + pieces.len().saturating_sub(1);
         // Joined straight into the new bytes object, so the result is copied once
-        let formatted = PyBytes::new_with(py, length, |buffer| {
-            let mut at = 0;
-            for (index, piece) in pieces.iter().enumerate() {
-                if index > 0 {
-                    buffer[at] = b',';
-                    at += 1;
-                }
-                buffer[at..at + piece.len()].copy_from_slice(piece);
-                at += piece.len();
-            }
+        let formatted = PyBytes::new_with(py, joined_len(&pieces), |buffer| {
+            join_into(&pieces, buffer);
             Ok(())
         })?;
         Ok(formatted.unbind())

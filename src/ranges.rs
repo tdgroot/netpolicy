@@ -42,11 +42,7 @@ impl<A: Addr> Merged<A> {
             }
             buckets.push(index as u32);
         }
-        Merged {
-            starts,
-            ends,
-            buckets,
-        }
+        Merged { starts, ends, buckets }
     }
 
     pub fn len(&self) -> usize {
@@ -69,10 +65,7 @@ impl<A: Addr> Merged<A> {
         // The first range ending in or after the next bucket ends after `address` too, so the answer is
         // at most that one
         let count = self.ends.len();
-        let high = self
-            .buckets
-            .get(bucket + 1)
-            .map_or(count, |&next| (next as usize + 1).min(count));
+        let high = self.buckets.get(bucket + 1).map_or(count, |&next| (next as usize + 1).min(count));
         low + self.ends[low..high].partition_point(|&end| end < address)
     }
 
@@ -83,9 +76,7 @@ impl<A: Addr> Merged<A> {
     }
 
     pub fn overlaps_any(&self, ranges: &[(A, A)]) -> bool {
-        ranges
-            .iter()
-            .any(|&(first, last)| self.overlaps(first, last))
+        ranges.iter().any(|&(first, last)| self.overlaps(first, last))
     }
 
     /// Index range of the ranges overlapping first..=last
@@ -182,10 +173,7 @@ fn render_into<A: Addr>(ranges: &Merged<A>, rendered: &mut Rendered) {
 /// Renders the networks covering the ranges in numeric order, IPv4 before IPv6
 pub fn render(ipv4: &Merged<u32>, ipv6: &Merged<u128>) -> Rendered {
     let count = ipv4.len() + ipv6.len();
-    let mut rendered = Rendered {
-        text: Vec::with_capacity(count * 16),
-        offsets: Vec::with_capacity(count),
-    };
+    let mut rendered = Rendered { text: Vec::with_capacity(count * 16), offsets: Vec::with_capacity(count) };
     render_into(ipv4, &mut rendered);
     render_into(ipv6, &mut rendered);
     rendered
@@ -194,16 +182,8 @@ pub fn render(ipv4: &Merged<u32>, ipv6: &Merged<u128>) -> Rendered {
 /// The pieces of `text`, as rendered with `offsets`, with the networks of some ranges replaced. Each
 /// replacement is a range index, in increasing order, with the networks to put in its place, possibly none.
 /// Joining the pieces with commas gives the new text.
-pub fn splice<'a>(
-    text: &'a [u8],
-    offsets: &[u32],
-    replacements: &'a [(usize, Vec<u8>)],
-) -> Vec<&'a [u8]> {
-    let end = |index: usize| {
-        offsets
-            .get(index + 1)
-            .map_or(text.len(), |&next| next as usize - 1)
-    };
+pub fn splice<'a>(text: &'a [u8], offsets: &[u32], replacements: &'a [(usize, Vec<u8>)]) -> Vec<&'a [u8]> {
+    let end = |index: usize| offsets.get(index + 1).map_or(text.len(), |&next| next as usize - 1);
     let mut pieces = Vec::with_capacity(2 * replacements.len() + 1);
     let mut next = 0;
     for (index, networks) in replacements {
@@ -220,6 +200,24 @@ pub fn splice<'a>(
         pieces.push(&text[offsets[next] as usize..]);
     }
     pieces
+}
+
+/// Length of the pieces joined with commas
+pub fn joined_len(pieces: &[&[u8]]) -> usize {
+    pieces.iter().map(|piece| piece.len()).sum::<usize>() + pieces.len().saturating_sub(1)
+}
+
+/// Writes the pieces into `buffer`, separated by commas. `buffer` must be `joined_len(pieces)` long.
+pub fn join_into(pieces: &[&[u8]], buffer: &mut [u8]) {
+    let mut at = 0;
+    for (index, piece) in pieces.iter().enumerate() {
+        if index > 0 {
+            buffer[at] = b',';
+            at += 1;
+        }
+        buffer[at..at + piece.len()].copy_from_slice(piece);
+        at += piece.len();
+    }
 }
 
 #[cfg(test)]
@@ -244,11 +242,7 @@ mod tests {
     #[test]
     fn merges_nested_and_touching_ranges() {
         // 1.2.2.0/24, 1.2.3.0/24 and 1.2.3.4 inside it make 1.2.2.0/23
-        let ranges = vec![
-            (0x01020304, 0x01020304),
-            (0x01020300, 0x010203ff),
-            (0x01020200, 0x010202ff),
-        ];
+        let ranges = vec![(0x01020304, 0x01020304), (0x01020300, 0x010203ff), (0x01020200, 0x010202ff)];
         assert_eq!(format(ranges), "1.2.2.0/23");
     }
 
@@ -257,39 +251,26 @@ mod tests {
         assert_eq!(format(vec![(0, u32::MAX)]), "0.0.0.0/0");
         let allowed = Merged::new(vec![(u32::MAX - 1, u32::MAX)]);
         let blocked = Merged::new(vec![(u32::MAX - 3, u32::MAX)]);
-        assert_eq!(
-            format(blocked.without(&allowed).iter().collect()),
-            "255.255.255.252/31"
-        );
+        assert_eq!(format(blocked.without(&allowed).iter().collect()), "255.255.255.252/31");
         let everything = Merged::new(vec![(0u32, u32::MAX)]);
         assert!(everything.carve_out_of([(5, 10)]).is_empty());
     }
 
     #[test]
     fn splice_replaces_ranges() {
-        let ranges = vec![
-            (0x01020304, 0x01020304),
-            (0x05060708, 0x05060709),
-            (0x09090900, 0x090909ff),
-        ];
+        let ranges = vec![(0x01020304, 0x01020304), (0x05060708, 0x05060709), (0x09090900, 0x090909ff)];
         let ranges = Merged::new(ranges);
         let rendered = render(&ranges, &Merged::new(Vec::new()));
         assert_eq!(rendered.text, b"1.2.3.4,5.6.7.8/31,9.9.9.0/24");
         let join = |replacements: &[(usize, Vec<u8>)]| {
-            splice(&rendered.text, &rendered.offsets, replacements).join(&b","[..])
+            let pieces = splice(&rendered.text, &rendered.offsets, replacements);
+            let mut buffer = vec![0; joined_len(&pieces)];
+            join_into(&pieces, &mut buffer);
+            buffer
         };
-        assert_eq!(
-            join(&[(1, b"5.6.7.9".to_vec())]),
-            b"1.2.3.4,5.6.7.9,9.9.9.0/24"
-        );
-        assert_eq!(
-            join(&[(0, Vec::new()), (2, b"9.9.9.128/25".to_vec())]),
-            b"5.6.7.8/31,9.9.9.128/25"
-        );
-        assert_eq!(
-            join(&[(0, Vec::new()), (1, Vec::new()), (2, Vec::new())]),
-            b""
-        );
+        assert_eq!(join(&[(1, b"5.6.7.9".to_vec())]), b"1.2.3.4,5.6.7.9,9.9.9.0/24");
+        assert_eq!(join(&[(0, Vec::new()), (2, b"9.9.9.128/25".to_vec())]), b"5.6.7.8/31,9.9.9.128/25");
+        assert_eq!(join(&[(0, Vec::new()), (1, Vec::new()), (2, Vec::new())]), b"");
         assert_eq!(join(&[]), rendered.text);
     }
 }

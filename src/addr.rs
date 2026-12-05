@@ -49,11 +49,7 @@ macro_rules! impl_addr_math {
 
         #[inline]
         fn block_host_bits(first: Self, last: Self) -> u32 {
-            let alignment = if first == 0 {
-                <$t>::BITS
-            } else {
-                first.trailing_zeros()
-            };
+            let alignment = if first == 0 { <$t>::BITS } else { first.trailing_zeros() };
             let span = last - first;
             let fits = if span == <$t>::MAX {
                 <$t>::BITS
@@ -85,11 +81,7 @@ const DECIMALS: [([u8; 4], u8); 256] = {
     let mut table = [([0u8; 4], 0u8); 256];
     let mut n = 0;
     while n < 256 {
-        let (hundreds, tens, ones) = (
-            b'0' + (n / 100) as u8,
-            b'0' + (n / 10 % 10) as u8,
-            b'0' + (n % 10) as u8,
-        );
+        let (hundreds, tens, ones) = (b'0' + (n / 100) as u8, b'0' + (n / 10 % 10) as u8, b'0' + (n % 10) as u8);
         table[n] = if n >= 100 {
             ([hundreds, tens, ones, b'.'], 3)
         } else if n >= 10 {
@@ -107,6 +99,7 @@ impl Addr for u32 {
 
     #[inline]
     fn write(self, out: &mut Vec<u8>) {
+        // Built on the stack with fixed size copies, then appended in one go
         let mut buf = [0u8; 16];
         let mut len = 0;
         for shift in [24, 16, 8, 0] {
@@ -118,11 +111,11 @@ impl Addr for u32 {
     }
 
     fn sort_ranges(ranges: &mut Vec<(Self, Self)>) {
-        let mut keys: Vec<u64> = ranges
-            .iter()
-            .map(|&(first, last)| u64::from(first) << 32 | u64::from(last))
-            .collect();
-        radix_sort(&mut keys, 32, 64);
+        // Packed into one integer with the first address on top, so a radix sort over the top half orders
+        // them by first address
+        let mut keys: Vec<u64> =
+            ranges.iter().map(|&(first, last)| u64::from(first) << 32 | u64::from(last)).collect();
+        radix_sort_by_high_half(&mut keys);
         ranges.clear();
         ranges.extend(keys.into_iter().map(|key| ((key >> 32) as u32, key as u32)));
     }
@@ -133,6 +126,8 @@ impl Addr for u128 {
 
     #[inline]
     fn write(self, out: &mut Vec<u8>) {
+        // Rust compresses the longest run of zero groups and prints IPv4-mapped addresses as
+        // ::ffff:a.b.c.d, which matches Python 3.13 and newer. The test suite checks this against ipaddress.
         write!(out, "{}", Ipv6Addr::from(self)).expect("writing to a Vec cannot fail");
     }
 
@@ -141,18 +136,18 @@ impl Addr for u128 {
     }
 }
 
-/// Sorts integers by bits `low..high`, a byte per pass, with every pass's histogram counted in a single read.
-/// Stable, so keys equal in those bits keep their order.
-pub fn radix_sort(keys: &mut Vec<u64>, low: u32, high: u32) {
-    let shifts: Vec<u32> = (low..high).step_by(8).collect();
-    let mut counts = vec![[0u32; 256]; shifts.len()];
+/// Sorts integers by their top 32 bits, a byte per pass, with every pass's histogram counted in a single
+/// read. Stable, so keys with the same top half keep their order.
+pub fn radix_sort_by_high_half(keys: &mut Vec<u64>) {
+    const SHIFTS: [u32; 4] = [32, 40, 48, 56];
+    let mut counts = [[0u32; 256]; 4];
     for &key in keys.iter() {
-        for (&shift, counts) in shifts.iter().zip(counts.iter_mut()) {
+        for (shift, counts) in SHIFTS.iter().zip(counts.iter_mut()) {
             counts[(key >> shift & 255) as usize] += 1;
         }
     }
     let mut scratch = vec![0u64; keys.len()];
-    for (&shift, counts) in shifts.iter().zip(counts.iter_mut()) {
+    for (shift, counts) in SHIFTS.iter().zip(counts.iter_mut()) {
         // A pass where every key has the same byte would not move anything
         if counts.iter().any(|&count| count as usize == keys.len()) {
             continue;
@@ -266,20 +261,15 @@ mod tests {
 
     #[test]
     fn writes_like_std() {
-        for address in [
-            0u32, 1, 0x0a000001, 0x7f000001, 0xc0a80164, 0xffffffff, 0x01020304, 0x640a6409,
-        ] {
+        for address in [0u32, 1, 0x0a000001, 0x7f000001, 0xc0a80164, 0xffffffff, 0x01020304, 0x640a6409] {
             let mut out = Vec::new();
             address.write(&mut out);
-            assert_eq!(
-                String::from_utf8(out).unwrap(),
-                std::net::Ipv4Addr::from(address).to_string()
-            );
+            assert_eq!(String::from_utf8(out).unwrap(), std::net::Ipv4Addr::from(address).to_string());
         }
     }
 
     #[test]
-    fn radix_sort_sorts_by_the_given_bits() {
+    fn radix_sort_sorts_by_the_high_half() {
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
         let mut keys: Vec<u64> = (0..10_000)
             .map(|_| {
@@ -291,24 +281,15 @@ mod tests {
             .collect();
         let mut expected = keys.clone();
         expected.sort_by_key(|key| key >> 32);
-        radix_sort(&mut keys, 32, 64);
+        radix_sort_by_high_half(&mut keys);
         assert_eq!(keys, expected);
     }
 
     #[test]
     fn pair_fast_path() {
-        assert_eq!(
-            parse_pair_fast("1.2.3.4", 24),
-            Some(Parsed::V4(0x01020300, 0x010203ff))
-        );
+        assert_eq!(parse_pair_fast("1.2.3.4", 24), Some(Parsed::V4(0x01020300, 0x010203ff)));
         assert_eq!(parse_pair_fast("::1", 128), Some(Parsed::V6(1, 1)));
-        for (ip, cidr) in [
-            ("1.2.3.4", 33),
-            ("1.2.3.4", -1),
-            ("1.2.3.0/24", 24),
-            ("nope", 8),
-            ("::1", 129),
-        ] {
+        for (ip, cidr) in [("1.2.3.4", 33), ("1.2.3.4", -1), ("1.2.3.0/24", 24), ("nope", 8), ("::1", 129)] {
             assert_eq!(parse_pair_fast(ip, cidr), None, "{ip}/{cidr}");
         }
     }
@@ -333,23 +314,9 @@ mod tests {
 
     #[test]
     fn parsing() {
-        assert_eq!(
-            parse_fast("1.2.3.4"),
-            Some(Parsed::V4(0x01020304, 0x01020304))
-        );
-        assert_eq!(
-            parse_fast("1.2.3.4/24"),
-            Some(Parsed::V4(0x01020300, 0x010203ff))
-        );
-        for bad in [
-            "01.2.3.4",
-            "1.2.3",
-            "1.2.3.4/33",
-            "1.2.3.4/",
-            "1.2.3.4/+1",
-            "1.2.3.4/255.0.0.0",
-            " 1.2.3.4",
-        ] {
+        assert_eq!(parse_fast("1.2.3.4"), Some(Parsed::V4(0x01020304, 0x01020304)));
+        assert_eq!(parse_fast("1.2.3.4/24"), Some(Parsed::V4(0x01020300, 0x010203ff)));
+        for bad in ["01.2.3.4", "1.2.3", "1.2.3.4/33", "1.2.3.4/", "1.2.3.4/+1", "1.2.3.4/255.0.0.0", " 1.2.3.4"] {
             assert_eq!(parse_fast(bad), None, "{bad}");
         }
     }

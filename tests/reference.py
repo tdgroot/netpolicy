@@ -103,13 +103,17 @@ def string_sorted_policy(deny_items: Iterable[NetworkItem], allow_items: Iterabl
     return ",".join(sorted(formatted))
 
 
+def render(policy: Policy, allowlist: NetworkItem | Iterable[NetworkItem] = ()) -> str:
+    return policy.render_excluding(allowlist).decode()
+
+
 def reference_range(ip: str) -> tuple[int, int, int]:
     network = ipaddress.ip_network(ip, strict=False)
     return network.version, int(network.network_address), int(network.broadcast_address)
 
 
 def policy_range(ip: str) -> tuple[int, int, int]:
-    rendered = Policy(deny=[ip]).render_excluding().decode()
+    rendered = render(Policy(deny=[ip]))
     network = ipaddress.ip_network(rendered, strict=False)
     return network.version, int(network.network_address), int(network.broadcast_address)
 
