@@ -35,7 +35,7 @@ Keep an eye on the number of skipped entries. If the feed changes format, every 
 
 - Plain IPs and numeric prefixes are parsed in Rust. Anything else, such as netmask notation, scope IDs or invalid input, goes through `ipaddress.ip_network(ip, strict=False)`. The accepted input and the `ValueError` messages are therefore the same as `ipaddress`.
 - IPv4-mapped IPv6 addresses are formatted as `::ffff:1.2.3.4`, like Python 3.13 and newer do.
-- The GIL is released while ranges are carved and formatted.
+- The GIL is released while a policy is built. `render_excluding()` patches the prebuilt list instead of rendering it again, so it stays fast even when the allowlist overlaps the policy.
 - `Policy` is immutable, so one instance can be shared between threads.
 
 ## Development
@@ -46,4 +46,5 @@ You need Rust 1.85 or newer and [uv](https://docs.astral.sh/uv/).
 uv sync --extra test          # creates .venv, builds the extension and installs pytest
 uv run pytest tests           # parity tests against the ipaddress reference implementation
 cargo test --lib              # Rust unit tests
+uv run python bench/bench_policy.py   # timings on a production shaped data set
 ```

@@ -54,3 +54,32 @@ def test_bare_string_and_pair_inputs() -> None:
     assert Policy(deny="1.2.3.4,5.6.7.8").render_excluding() == "1.2.3.4,5.6.7.8"
     assert Policy(deny=("1.2.3.4", 32)).render_excluding() == "1.2.3.4"
     assert Policy(deny=[], allow=("1.2.3.4", 32)).render_excluding() == ""
+
+
+def test_ipv6_networks_sort_between_ipv4_networks_like_strings() -> None:
+    deny = [
+        "1.1.1.1", "2.0.0.1", "20.1.1.1", "200.1.1.1", "201.1.1.1", "25.0.0.0/8", "255.1.1.1", "9.9.9.9",
+        "2001:db8::", "20::1", "1::", "255::/16", "25::1", "3::", "::1", "a::", "200::", "2::5", "9::/120",
+    ]
+    assert Policy(deny=deny).render_excluding() == reference_policy(deny, [])
+
+
+def test_render_excluding_nested_and_duplicate_networks() -> None:
+    deny = ["9.9.9.0/24", "9.9.9.5", "9.9.9.5", "9.9.9.128/25", "9.9.9.200", "10.0.0.0/8", "2001:db8::/120"]
+    policy = Policy(deny=deny)
+    for allowed in (
+        ["9.9.9.200"],
+        ["9.9.9.5"],
+        ["9.9.9.0/25"],
+        ["10.1.2.3", "9.9.9.0/24"],
+        ["2001:db8::80/121", "9.9.9.1"],
+        ["0.0.0.0/0"],
+    ):
+        assert policy.render_excluding(allowed) == reference_policy(deny, allowed)
+
+
+def test_comma_separated_string_with_every_kind_of_entry() -> None:
+    items = ["1.2.3.4", "10.0.0.0/8", "::1", "2001:db8::/32", "1.2.3.4/255.255.255.0", "9.9.9.9", "01.2.3.4"]
+    policy = Policy(deny=",".join(items), skip_invalid_deny=True)
+    assert policy.render_excluding() == reference_policy(items[:-1], [])
+    assert [entry for entry, _ in policy.skipped] == ["01.2.3.4"]

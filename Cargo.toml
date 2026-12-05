@@ -15,6 +15,7 @@ name = "netpolicy"
 crate-type = ["cdylib"]
 
 [dependencies]
+memchr = "2"
 # abi3-py312 builds one wheel per platform that works on Python 3.12 and every newer version
 pyo3 = { version = "0.30.1", features = ["abi3-py312"] }
 
