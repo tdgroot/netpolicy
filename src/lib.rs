@@ -11,7 +11,7 @@ mod addr;
 mod ranges;
 
 use addr::{Parsed, parse_fast, parse_pair_fast, parse_v4};
-use ranges::{Merged, join_into, joined_len, render, splice, write_range};
+use ranges::{RangeSet, join_into, joined_len, render, splice, write_range};
 
 /// Ranges of both IP versions
 #[derive(Default)]
@@ -167,11 +167,11 @@ fn parse_networks<'py>(
 
 /// The ranges of `policy` the allowed ranges touch, each as its index plus `base` and the networks covering
 /// what is left of it, in increasing order of index
-fn carve_touched<A: addr::Addr>(policy: &Merged<A>, allowed: Vec<(A, A)>, base: usize) -> Vec<(usize, Vec<u8>)> {
+fn carve_touched<A: addr::Addr>(policy: &RangeSet<A>, allowed: Vec<(A, A)>, base: usize) -> Vec<(usize, Vec<u8>)> {
     if allowed.is_empty() {
         return Vec::new();
     }
-    let allowed = Merged::new(allowed);
+    let allowed = RangeSet::new(allowed);
     let mut touched: Vec<usize> =
         allowed.iter().filter_map(|(first, last)| policy.overlapping(first, last)).flatten().collect();
     touched.sort_unstable();
@@ -212,10 +212,10 @@ fn carve_touched<A: addr::Addr>(policy: &Merged<A>, allowed: Vec<(A, A)>, base: 
 #[pyclass(frozen, module = "netpolicy")]
 struct Policy {
     /// The denied addresses without the allowed ones, as sorted ranges that do not touch
-    v4: Merged<u32>,
-    v6: Merged<u128>,
-    formatted: Py<PyBytes>,
-    /// Where the networks of each range start in `formatted`, IPv4 ranges first
+    v4: RangeSet<u32>,
+    v6: RangeSet<u128>,
+    rendered: Py<PyBytes>,
+    /// Where the networks of each range start in `rendered`, IPv4 ranges first
     offsets: Vec<u32>,
     skipped: Py<PyTuple>,
 }
@@ -240,17 +240,17 @@ impl Policy {
             parse_networks(py, allow, &mut allowed, None)?;
         }
 
-        let (v4, v6, rendered) = py.detach(move || {
-            let v4 = Merged::new(denied.v4).without(&Merged::new(allowed.v4));
-            let v6 = Merged::new(denied.v6).without(&Merged::new(allowed.v6));
-            let rendered = render(&v4, &v6);
-            (v4, v6, rendered)
+        let (v4, v6, output) = py.detach(move || {
+            let v4 = RangeSet::new(denied.v4).without(&RangeSet::new(allowed.v4));
+            let v6 = RangeSet::new(denied.v6).without(&RangeSet::new(allowed.v6));
+            let output = render(&v4, &v6);
+            (v4, v6, output)
         });
         Ok(Policy {
             v4,
             v6,
-            formatted: PyBytes::new(py, &rendered.text).unbind(),
-            offsets: rendered.offsets,
+            rendered: PyBytes::new(py, &output.text).unbind(),
+            offsets: output.offsets,
             skipped: PyTuple::new(py, skipped)?.unbind(),
         })
     }
@@ -268,19 +268,19 @@ impl Policy {
             parse_networks(py, allowlist, &mut allowed, None)?;
         }
         if !self.v4.overlaps_any(&allowed.v4) && !self.v6.overlaps_any(&allowed.v6) {
-            return Ok(self.formatted.clone_ref(py));
+            return Ok(self.rendered.clone_ref(py));
         }
         // Only the ranges the allowed ranges touch change, and what is left of a range stays in its place in
         // the numeric order, so the rendered policy is patched instead of rendered again
         let mut replacements = carve_touched(&self.v4, allowed.v4, 0);
         replacements.extend(carve_touched(&self.v6, allowed.v6, self.v4.len()));
-        let pieces = splice(self.formatted.bind(py).as_bytes(), &self.offsets, &replacements);
+        let pieces = splice(self.rendered.bind(py).as_bytes(), &self.offsets, &replacements);
         // Joined straight into the new bytes object, so the result is copied once
-        let formatted = PyBytes::new_with(py, joined_len(&pieces), |buffer| {
+        let rendered = PyBytes::new_with(py, joined_len(&pieces), |buffer| {
             join_into(&pieces, buffer);
             Ok(())
         })?;
-        Ok(formatted.unbind())
+        Ok(rendered.unbind())
     }
 
     /// The number of stored ranges, before they are summarized into networks.

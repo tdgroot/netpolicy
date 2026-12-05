@@ -3,7 +3,7 @@ use crate::addr::{Addr, BUCKET_BITS, push_decimal};
 
 /// Sorted, non-overlapping ranges where touching ranges are joined. Starts and ends live in separate
 /// vectors so the ends can be binary searched.
-pub struct Merged<A: Addr> {
+pub struct RangeSet<A: Addr> {
     starts: Vec<A>,
     ends: Vec<A>,
     /// For every bucket of the address space, the index of the first range that ends in or after it.
@@ -11,7 +11,7 @@ pub struct Merged<A: Addr> {
     buckets: Vec<u32>,
 }
 
-impl<A: Addr> Merged<A> {
+impl<A: Addr> RangeSet<A> {
     pub fn new(mut ranges: Vec<(A, A)>) -> Self {
         A::sort_ranges(&mut ranges);
         Self::from_sorted(ranges)
@@ -42,7 +42,7 @@ impl<A: Addr> Merged<A> {
             }
             buckets.push(index as u32);
         }
-        Merged { starts, ends, buckets }
+        RangeSet { starts, ends, buckets }
     }
 
     pub fn len(&self) -> usize {
@@ -127,9 +127,9 @@ impl<A: Addr> Merged<A> {
     }
 
     /// These ranges without the addresses in `excluded`
-    pub fn without(&self, excluded: &Merged<A>) -> Merged<A> {
+    pub fn without(&self, excluded: &RangeSet<A>) -> RangeSet<A> {
         // Carving only removes addresses, so what remains stays sorted and nothing touches
-        Merged::from_sorted(excluded.carve_out_of(self.iter()))
+        RangeSet::from_sorted(excluded.carve_out_of(self.iter()))
     }
 }
 
@@ -160,7 +160,7 @@ pub struct Rendered {
     pub offsets: Vec<u32>,
 }
 
-fn render_into<A: Addr>(ranges: &Merged<A>, rendered: &mut Rendered) {
+fn render_into<A: Addr>(ranges: &RangeSet<A>, rendered: &mut Rendered) {
     for range in ranges.iter() {
         if !rendered.text.is_empty() {
             rendered.text.push(b',');
@@ -171,7 +171,7 @@ fn render_into<A: Addr>(ranges: &Merged<A>, rendered: &mut Rendered) {
 }
 
 /// Renders the networks covering the ranges in numeric order, IPv4 before IPv6
-pub fn render(ipv4: &Merged<u32>, ipv6: &Merged<u128>) -> Rendered {
+pub fn render(ipv4: &RangeSet<u32>, ipv6: &RangeSet<u128>) -> Rendered {
     let count = ipv4.len() + ipv6.len();
     let mut rendered = Rendered { text: Vec::with_capacity(count * 16), offsets: Vec::with_capacity(count) };
     render_into(ipv4, &mut rendered);
@@ -225,14 +225,14 @@ mod tests {
     use super::*;
 
     fn format(ranges: Vec<(u32, u32)>) -> String {
-        String::from_utf8(render(&Merged::new(ranges), &Merged::new(Vec::new())).text).unwrap()
+        String::from_utf8(render(&RangeSet::new(ranges), &RangeSet::new(Vec::new())).text).unwrap()
     }
 
     #[test]
     fn carve_and_format() {
         // blocked 9.9.9.0/24, allowed 9.9.9.5
-        let blocked = Merged::new(vec![(0x09090900u32, 0x090909ff)]);
-        let allowed = Merged::new(vec![(0x09090905u32, 0x09090905)]);
+        let blocked = RangeSet::new(vec![(0x09090900u32, 0x090909ff)]);
+        let allowed = RangeSet::new(vec![(0x09090905u32, 0x09090905)]);
         assert_eq!(
             format(blocked.without(&allowed).iter().collect()),
             "9.9.9.0/30,9.9.9.4,9.9.9.6/31,9.9.9.8/29,9.9.9.16/28,9.9.9.32/27,9.9.9.64/26,9.9.9.128/25"
@@ -249,18 +249,18 @@ mod tests {
     #[test]
     fn address_space_edges() {
         assert_eq!(format(vec![(0, u32::MAX)]), "0.0.0.0/0");
-        let allowed = Merged::new(vec![(u32::MAX - 1, u32::MAX)]);
-        let blocked = Merged::new(vec![(u32::MAX - 3, u32::MAX)]);
+        let allowed = RangeSet::new(vec![(u32::MAX - 1, u32::MAX)]);
+        let blocked = RangeSet::new(vec![(u32::MAX - 3, u32::MAX)]);
         assert_eq!(format(blocked.without(&allowed).iter().collect()), "255.255.255.252/31");
-        let everything = Merged::new(vec![(0u32, u32::MAX)]);
+        let everything = RangeSet::new(vec![(0u32, u32::MAX)]);
         assert!(everything.carve_out_of([(5, 10)]).is_empty());
     }
 
     #[test]
     fn splice_replaces_ranges() {
         let ranges = vec![(0x01020304, 0x01020304), (0x05060708, 0x05060709), (0x09090900, 0x090909ff)];
-        let ranges = Merged::new(ranges);
-        let rendered = render(&ranges, &Merged::new(Vec::new()));
+        let ranges = RangeSet::new(ranges);
+        let rendered = render(&ranges, &RangeSet::new(Vec::new()));
         assert_eq!(rendered.text, b"1.2.3.4,5.6.7.8/31,9.9.9.0/24");
         let join = |replacements: &[(usize, Vec<u8>)]| {
             let pieces = splice(&rendered.text, &rendered.offsets, replacements);
