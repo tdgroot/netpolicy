@@ -11,7 +11,7 @@ policy = Policy(
     deny=["1.2.3.4", "5.6.7.8", ("9.9.9.0", 24)],
     allow=[("9.9.9.5", 32)],
 )
-policy.render_excluding(["5.6.7.8", "10.0.0.0/24"])  # more networks to allow, b"1.2.3.4,9.9.9.0/30,..."
+policy.render_excluding(["5.6.7.8", "10.0.0.0/24"])
 ```
 
 Build `Policy` once and keep it for as long as its input stays the same. `render_excluding()` returns the comma-separated block list as ASCII bytes, with the additional allowed networks removed. If none of them overlap the policy, the result is unchanged. Call `.decode()` on it if you need a `str`.
@@ -30,13 +30,6 @@ if policy.skipped:
 Invalid allow entries always raise, because skipping one would block addresses that are meant to be allowed. The same goes for `render_excluding()`. Entries that are neither a string nor an `(ip, cidr)` pair raise `TypeError` in both modes, since that's a bug in the caller rather than bad data.
 
 Keep an eye on the number of skipped entries. If the feed changes format, every entry fails and the policy comes out empty.
-
-## Behaviour
-
-- Plain IPs and numeric prefixes are parsed in Rust. Anything else, such as netmask notation, scope IDs or invalid input, goes through `ipaddress.ip_network(ip, strict=False)`. The accepted input and the `ValueError` messages are therefore the same as `ipaddress`.
-- IPv4-mapped IPv6 addresses are formatted as `::ffff:1.2.3.4`, like Python 3.13 and newer do.
-- The GIL is released while a policy is built. `render_excluding()` patches the prebuilt list instead of rendering it again, so it stays fast even when the allowlist overlaps the policy.
-- `Policy` is immutable, so one instance can be shared between threads.
 
 ## Development
 
