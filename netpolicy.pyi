@@ -6,7 +6,8 @@ type NetworkItem = str | tuple[str, int]
 @final
 class Policy:
     """
-    The effective set of denied networks after applying allow rules.
+    The effective set of denied networks after applying allow rules, as the smallest set of networks covering
+    them, in numeric order with IPv4 before IPv6.
 
     Build it once and reuse it for as long as its input does not change. render_excluding() returns the
     comma-separated block list with additional allowed networks removed.

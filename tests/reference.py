@@ -23,7 +23,43 @@ def to_network(item: NetworkItem) -> IPNetwork:
     return ipaddress.ip_network(f"{ip}/{cidr}", strict=False)
 
 
+def merged(networks: Iterable[IPNetwork]) -> list[tuple[int, int]]:
+    """Sorted (first, last) address ranges of the networks, with overlapping and touching ones joined"""
+    ranges: list[tuple[int, int]] = []
+    for first, last in sorted((int(n.network_address), int(n.broadcast_address)) for n in networks):
+        if ranges and first <= ranges[-1][1] + 1:
+            ranges[-1] = (ranges[-1][0], max(ranges[-1][1], last))
+        else:
+            ranges.append((first, last))
+    return ranges
+
+
 def reference_policy(deny_items: Iterable[NetworkItem], allow_items: Iterable[NetworkItem]) -> str:
+    """The denied addresses minus the allowed ones, as the smallest set of networks, IPv4 first, numeric order"""
+    deny = [to_network(item) for item in deny_items]
+    allow = [to_network(item) for item in allow_items]
+    rendered = []
+    for version, address_class in ((4, ipaddress.IPv4Address), (6, ipaddress.IPv6Address)):
+        remaining = merged(n for n in deny if n.version == version)
+        for allowed_first, allowed_last in merged(n for n in allow if n.version == version):
+            pieces = []
+            for first, last in remaining:
+                if allowed_last < first or allowed_first > last:
+                    pieces.append((first, last))
+                    continue
+                if first < allowed_first:
+                    pieces.append((first, allowed_first - 1))
+                if allowed_last < last:
+                    pieces.append((allowed_last + 1, last))
+            remaining = pieces
+        for first, last in remaining:
+            for network in ipaddress.summarize_address_range(address_class(first), address_class(last)):
+                rendered.append(str(network.network_address) if network.num_addresses == 1 else str(network))
+    return ",".join(rendered)
+
+
+def string_sorted_policy(deny_items: Iterable[NetworkItem], allow_items: Iterable[NetworkItem]) -> str:
+    """The output format before 0.3: every denied network carved separately, sorted as strings"""
     deny = [to_network(item) for item in deny_items]
     allow = [to_network(item) for item in allow_items]
 

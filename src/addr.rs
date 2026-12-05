@@ -1,9 +1,6 @@
 //! Integer address math shared by IPv4 (u32) and IPv6 (u128), plus parsing and formatting.
-use std::fmt::Write;
+use std::io::Write;
 use std::net::Ipv6Addr;
-
-/// The address space is split in 2^BUCKET_BITS slices to narrow down binary searches
-pub const BUCKET_BITS: u32 = 12;
 
 pub trait Addr: Copy + Ord + Send + Sync + 'static {
     const BITS: u32;
@@ -18,14 +15,17 @@ pub trait Addr: Copy + Ord + Send + Sync + 'static {
     /// Last address of the network of 2^host_bits addresses starting at `first`
     fn block_last(first: Self, host_bits: u32) -> Self;
     /// Appends the address formatted like Python's str(ipaddress.ip_address(...))
-    fn write(self, buf: &mut String);
+    fn write(self, out: &mut Vec<u8>);
     /// Which of the 2^BUCKET_BITS equal slices of the address space this address falls in
     fn bucket(self) -> usize;
     /// First address of a bucket
     fn bucket_start(bucket: usize) -> Self;
-    /// Sorts networks by first address, then by size, and drops duplicates
-    fn sort_networks(networks: &mut Vec<(Self, u8)>);
+    /// Sorts ranges by their first address
+    fn sort_ranges(ranges: &mut Vec<(Self, Self)>);
 }
+
+/// The address space is split in 2^BUCKET_BITS slices to narrow down binary searches
+pub const BUCKET_BITS: u32 = 12;
 
 macro_rules! impl_addr_math {
     ($t:ty) => {
@@ -80,33 +80,51 @@ macro_rules! impl_addr_math {
     };
 }
 
+/// Decimal digits of every number up to 255 followed by a dot, and how many digits there are
+const DECIMALS: [([u8; 4], u8); 256] = {
+    let mut table = [([0u8; 4], 0u8); 256];
+    let mut n = 0;
+    while n < 256 {
+        let (hundreds, tens, ones) = (
+            b'0' + (n / 100) as u8,
+            b'0' + (n / 10 % 10) as u8,
+            b'0' + (n % 10) as u8,
+        );
+        table[n] = if n >= 100 {
+            ([hundreds, tens, ones, b'.'], 3)
+        } else if n >= 10 {
+            ([tens, ones, b'.', 0], 2)
+        } else {
+            ([ones, b'.', 0, 0], 1)
+        };
+        n += 1;
+    }
+    table
+};
+
 impl Addr for u32 {
     impl_addr_math!(u32);
 
     #[inline]
-    fn write(self, buf: &mut String) {
-        push_decimal(buf, self >> 24);
-        buf.push('.');
-        push_decimal(buf, self >> 16 & 255);
-        buf.push('.');
-        push_decimal(buf, self >> 8 & 255);
-        buf.push('.');
-        push_decimal(buf, self & 255);
+    fn write(self, out: &mut Vec<u8>) {
+        let mut buf = [0u8; 16];
+        let mut len = 0;
+        for shift in [24, 16, 8, 0] {
+            let (digits, count) = DECIMALS[(self >> shift & 255) as usize];
+            buf[len..len + 4].copy_from_slice(&digits);
+            len += count as usize + 1;
+        }
+        out.extend_from_slice(&buf[..len - 1]);
     }
 
-    fn sort_networks(networks: &mut Vec<(Self, u8)>) {
-        // Packed into one integer, so a radix sort can do the work instead of comparisons
-        let mut keys: Vec<u64> = networks
+    fn sort_ranges(ranges: &mut Vec<(Self, Self)>) {
+        let mut keys: Vec<u64> = ranges
             .iter()
-            .map(|&(first, host_bits)| u64::from(first) << 6 | u64::from(host_bits))
+            .map(|&(first, last)| u64::from(first) << 32 | u64::from(last))
             .collect();
-        radix_sort(&mut keys, 38);
-        keys.dedup();
-        networks.clear();
-        networks.extend(
-            keys.into_iter()
-                .map(|key| ((key >> 6) as u32, (key & 63) as u8)),
-        );
+        radix_sort(&mut keys, 32, 64);
+        ranges.clear();
+        ranges.extend(keys.into_iter().map(|key| ((key >> 32) as u32, key as u32)));
     }
 }
 
@@ -114,30 +132,27 @@ impl Addr for u128 {
     impl_addr_math!(u128);
 
     #[inline]
-    fn write(self, buf: &mut String) {
-        // Rust compresses the longest run of zero groups and prints IPv4-mapped addresses as
-        // ::ffff:a.b.c.d, which matches Python 3.13 and newer. The test suite checks this against ipaddress.
-        write!(buf, "{}", Ipv6Addr::from(self)).expect("writing to a String cannot fail");
+    fn write(self, out: &mut Vec<u8>) {
+        write!(out, "{}", Ipv6Addr::from(self)).expect("writing to a Vec cannot fail");
     }
 
-    fn sort_networks(networks: &mut Vec<(Self, u8)>) {
-        networks.sort_unstable();
-        networks.dedup();
+    fn sort_ranges(ranges: &mut Vec<(Self, Self)>) {
+        ranges.sort_unstable();
     }
 }
 
-/// Sorts integers whose value fits in the lowest `bits` bits, a byte per pass, with every pass's
-/// histogram counted in a single read
-pub fn radix_sort(keys: &mut Vec<u64>, bits: u32) {
-    let passes = bits.div_ceil(8) as usize;
-    let mut counts = vec![[0u32; 256]; passes];
+/// Sorts integers by bits `low..high`, a byte per pass, with every pass's histogram counted in a single read.
+/// Stable, so keys equal in those bits keep their order.
+pub fn radix_sort(keys: &mut Vec<u64>, low: u32, high: u32) {
+    let shifts: Vec<u32> = (low..high).step_by(8).collect();
+    let mut counts = vec![[0u32; 256]; shifts.len()];
     for &key in keys.iter() {
-        for (pass, counts) in counts.iter_mut().enumerate() {
-            counts[(key >> (pass * 8) & 255) as usize] += 1;
+        for (&shift, counts) in shifts.iter().zip(counts.iter_mut()) {
+            counts[(key >> shift & 255) as usize] += 1;
         }
     }
     let mut scratch = vec![0u64; keys.len()];
-    for (pass, counts) in counts.iter_mut().enumerate() {
+    for (&shift, counts) in shifts.iter().zip(counts.iter_mut()) {
         // A pass where every key has the same byte would not move anything
         if counts.iter().any(|&count| count as usize == keys.len()) {
             continue;
@@ -147,7 +162,7 @@ pub fn radix_sort(keys: &mut Vec<u64>, bits: u32) {
             (*count, offset) = (offset, offset + *count);
         }
         for &key in keys.iter() {
-            let byte = (key >> (pass * 8) & 255) as usize;
+            let byte = (key >> shift & 255) as usize;
             scratch[counts[byte] as usize] = key;
             counts[byte] += 1;
         }
@@ -155,135 +170,11 @@ pub fn radix_sort(keys: &mut Vec<u64>, bits: u32) {
     }
 }
 
-/// IPv4 networks in the order of their string form, which is the order the policy is rendered in.
-///
-/// Python sorts the rendered networks as strings. For IPv4 that order follows from the octets alone: the
-/// dot after an octet and the slash or end after the last one sort below every digit, so comparing two
-/// networks as strings is the same as comparing their octets one by one by the string order of each
-/// octet's decimal form, then the prefix length the same way, with "no prefix length" first. Each of those
-/// fits in a few bits, so a network packs into one integer key that sorts in string order.
-pub mod v4 {
-    use std::sync::LazyLock;
-
-    pub const KEY_BITS: u32 = 38;
-
-    pub struct Tables {
-        /// Position of each octet's decimal form among all of them in string order, and back
-        rank: [u8; 256],
-        unrank: [u8; 256],
-        /// The same for the "/prefix" suffix, where prefix length 32 has no suffix and comes first
-        prefix_rank: [u8; 33],
-        prefix_unrank: [u8; 33],
-        /// Decimal digits of every octet followed by a dot, and the number of digits
-        digits: [([u8; 4], u8); 256],
-    }
-
-    static TABLES: LazyLock<Tables> = LazyLock::new(|| {
-        let mut tables = Tables {
-            rank: [0; 256],
-            unrank: [0; 256],
-            prefix_rank: [0; 33],
-            prefix_unrank: [0; 33],
-            digits: [([0; 4], 0); 256],
-        };
-        let mut octets: Vec<u8> = (0..=255).collect();
-        octets.sort_by_key(|octet| octet.to_string());
-        for (rank, &octet) in octets.iter().enumerate() {
-            tables.rank[octet as usize] = rank as u8;
-            tables.unrank[rank] = octet;
-        }
-        let mut prefixes: Vec<u8> = (0..=32).collect();
-        prefixes.sort_by_key(|&prefix| {
-            if prefix == 32 {
-                String::new()
-            } else {
-                format!("/{prefix}")
-            }
-        });
-        for (rank, &prefix) in prefixes.iter().enumerate() {
-            tables.prefix_rank[prefix as usize] = rank as u8;
-            tables.prefix_unrank[rank] = prefix;
-        }
-        for (octet, entry) in tables.digits.iter_mut().enumerate() {
-            let text = format!("{octet}.");
-            entry.0[..text.len()].copy_from_slice(text.as_bytes());
-            entry.1 = text.len() as u8 - 1;
-        }
-        tables
-    });
-
-    pub fn tables() -> &'static Tables {
-        &TABLES
-    }
-
-    impl Tables {
-        /// Key of the network starting at `first` with `host_bits` host bits, see the module docs
-        #[inline]
-        pub fn key(&self, first: u32, host_bits: u8) -> u64 {
-            let rank = |shift: u32| u64::from(self.rank[(first >> shift & 255) as usize]);
-            let prefix = u64::from(self.prefix_rank[32 - host_bits as usize]);
-            rank(24) << 30 | rank(16) << 22 | rank(8) << 14 | rank(0) << 6 | prefix
-        }
-
-        /// Rank of a key's first octet
-        #[inline]
-        pub fn first_octet_rank(key: u64) -> u64 {
-            key >> 30
-        }
-
-        /// How many first octets sort below `text` when followed by their dot. An IPv6 network's string
-        /// and an IPv4 one always differ within the IPv4 network's first octet and dot, since the IPv6 one
-        /// has a colon or a hex letter there and the IPv4 one a dot, so this tells which IPv4 networks an
-        /// IPv6 one sorts after.
-        pub fn first_octets_below(&self, text: &[u8]) -> u64 {
-            let (mut low, mut high) = (0usize, 256usize);
-            while low < high {
-                let middle = (low + high) / 2;
-                let (digits, count) = &self.digits[self.unrank[middle] as usize];
-                if &digits[..*count as usize + 1] < text {
-                    low = middle + 1;
-                } else {
-                    high = middle;
-                }
-            }
-            low as u64
-        }
-
-        /// Appends the network a key was made from, like Python's str() of it
-        #[inline]
-        pub fn write_key(&self, out: &mut Vec<u8>, key: u64) {
-            // Built on the stack with fixed size copies, then appended in one go
-            let mut buf = [0u8; 24];
-            let mut len = 0;
-            for shift in [30, 22, 14, 6] {
-                let (digits, count) =
-                    self.digits[self.unrank[(key >> shift & 255) as usize] as usize];
-                buf[len..len + 4].copy_from_slice(&digits);
-                len += count as usize + 1;
-            }
-            len -= 1;
-            let prefix = self.prefix_unrank[(key & 63) as usize];
-            if prefix != 32 {
-                let (digits, count) = self.digits[prefix as usize];
-                buf[len] = b'/';
-                buf[len + 1..len + 5].copy_from_slice(&digits);
-                len += count as usize + 1;
-            }
-            out.extend_from_slice(&buf[..len]);
-        }
-    }
-}
-
-/// Appends a number up to 999
+/// Appends a number up to 255
 #[inline]
-pub fn push_decimal(buf: &mut String, n: u32) {
-    if n >= 100 {
-        buf.push(char::from(b'0' + (n / 100) as u8));
-    }
-    if n >= 10 {
-        buf.push(char::from(b'0' + (n / 10 % 10) as u8));
-    }
-    buf.push(char::from(b'0' + (n % 10) as u8));
+pub fn push_decimal(out: &mut Vec<u8>, n: u32) {
+    let (digits, count) = &DECIMALS[n as usize];
+    out.extend_from_slice(&digits[..*count as usize]);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -374,50 +265,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v4_keys_sort_like_strings() {
-        let mut networks: Vec<(u32, u8)> = Vec::new();
-        for octet in [
-            0u32, 1, 2, 9, 10, 19, 20, 25, 99, 100, 101, 199, 200, 249, 250, 255,
+    fn writes_like_std() {
+        for address in [
+            0u32, 1, 0x0a000001, 0x7f000001, 0xc0a80164, 0xffffffff, 0x01020304, 0x640a6409,
         ] {
-            for host_bits in [0u8, 1, 8, 9, 22, 23, 24, 31, 32] {
-                let first = (octet << 24 | octet << 16 | 1 << 8 | octet)
-                    .network(32 - u32::from(host_bits))
-                    .0;
-                networks.push((first, host_bits));
-            }
-        }
-        let tables = v4::tables();
-        let text = |&(first, host_bits): &(u32, u8)| {
             let mut out = Vec::new();
-            tables.write_key(&mut out, tables.key(first, host_bits));
-            String::from_utf8(out).unwrap()
-        };
-        let mut by_key = networks.clone();
-        by_key.sort_by_key(|&(first, host_bits)| tables.key(first, host_bits));
-        let mut by_text = networks.clone();
-        by_text.sort_by_key(text);
-        assert_eq!(by_key, by_text);
-        let mut expected = String::new();
-        0x0a00_0000u32.write(&mut expected);
-        expected.push_str("/8");
-        assert_eq!(text(&(0x0a00_0000, 24)), expected);
-        assert_eq!(text(&(0x01020304, 0)), "1.2.3.4");
+            address.write(&mut out);
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                std::net::Ipv4Addr::from(address).to_string()
+            );
+        }
     }
 
     #[test]
-    fn radix_sort_sorts() {
+    fn radix_sort_sorts_by_the_given_bits() {
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
         let mut keys: Vec<u64> = (0..10_000)
             .map(|_| {
                 state ^= state << 13;
                 state ^= state >> 7;
                 state ^= state << 17;
-                state & ((1 << 38) - 1)
+                state
             })
             .collect();
         let mut expected = keys.clone();
-        expected.sort_unstable();
-        radix_sort(&mut keys, 38);
+        expected.sort_by_key(|key| key >> 32);
+        radix_sort(&mut keys, 32, 64);
         assert_eq!(keys, expected);
     }
 

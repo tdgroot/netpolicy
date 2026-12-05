@@ -11,7 +11,7 @@ mod addr;
 mod ranges;
 
 use addr::{Parsed, parse_fast, parse_pair_fast, parse_v4};
-use ranges::{Merged, Networks, network_string, render, splice, summarize};
+use ranges::{Merged, render, splice, write_range};
 
 /// Ranges of both IP versions
 #[derive(Default)]
@@ -27,7 +27,6 @@ impl Ranges {
             Parsed::V6(first, last) => self.v6.push((first, last)),
         }
     }
-
 }
 
 /// Unusual input like netmask notation or scope IDs, and invalid input, goes through ipaddress itself, so
@@ -35,10 +34,19 @@ impl Ranges {
 fn parse_with_ipaddress(py: Python<'_>, ip: &str) -> PyResult<Parsed> {
     let kwargs = PyDict::new(py);
     kwargs.set_item("strict", false)?;
-    let network = py.import("ipaddress")?.getattr("ip_network")?.call((ip,), Some(&kwargs))?;
+    let network = py
+        .import("ipaddress")?
+        .getattr("ip_network")?
+        .call((ip,), Some(&kwargs))?;
     let version: u8 = network.getattr("version")?.extract()?;
-    let first: u128 = network.getattr("network_address")?.call_method0("__int__")?.extract()?;
-    let last: u128 = network.getattr("broadcast_address")?.call_method0("__int__")?.extract()?;
+    let first: u128 = network
+        .getattr("network_address")?
+        .call_method0("__int__")?
+        .extract()?;
+    let last: u128 = network
+        .getattr("broadcast_address")?
+        .call_method0("__int__")?
+        .extract()?;
     Ok(match version {
         4 => Parsed::V4(first as u32, last as u32),
         _ => Parsed::V6(first, last),
@@ -123,7 +131,13 @@ fn parse_networks<'py>(
         return Ok(());
     }
     if let Ok((ip, cidr)) = networks.extract::<(PyBackedStr, i64)>() {
-        return collect(py, parse_pair(py, &ip, cidr), || networks.clone(), into, skipped);
+        return collect(
+            py,
+            parse_pair(py, &ip, cidr),
+            || networks.clone(),
+            into,
+            skipped,
+        );
     }
     if let Ok(list) = networks.cast::<PyList>() {
         into.v4.reserve(list.len());
@@ -139,7 +153,13 @@ fn parse_networks<'py>(
             into.v4.push((address, address));
             return Ok(());
         }
-        collect(py, parse_network_item(py, &network), move || network, into, skipped.as_deref_mut())
+        collect(
+            py,
+            parse_network_item(py, &network),
+            move || network,
+            into,
+            skipped.as_deref_mut(),
+        )
     };
     if let Ok(list) = networks.cast::<PyList>() {
         for network in list.iter() {
@@ -153,32 +173,41 @@ fn parse_networks<'py>(
     Ok(())
 }
 
-/// The networks covering what remains of the denied ranges after carving out the allowed ones
-fn networks_of<A: addr::Addr>(remaining: &[(A, A)]) -> Networks<A> {
-    let mut networks = Vec::with_capacity(remaining.len());
-    summarize(remaining, &mut networks);
-    Networks::new(networks)
-}
-
-/// Carves the allowed ranges out of the given networks: the networks the allowed ranges touch, and the
-/// networks covering what is left of them
-fn carve_networks<A: addr::Addr>(networks: &Networks<A>, allowed: &[(A, A)]) -> (Vec<String>, Vec<String>) {
+/// The ranges of `policy` the allowed ranges touch, each as its index plus `base` and the networks covering
+/// what is left of it, in increasing order of index
+fn carve_touched<A: addr::Addr>(
+    policy: &Merged<A>,
+    allowed: Vec<(A, A)>,
+    base: usize,
+) -> Vec<(usize, Vec<u8>)> {
     if allowed.is_empty() {
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     }
     let allowed = Merged::new(allowed);
-    let touched = networks.overlapping(&allowed);
-    let ranges: Vec<(A, A)> =
-        touched.iter().map(|&(first, host_bits)| (first, A::block_last(first, u32::from(host_bits)))).collect();
-    let mut pieces = Vec::new();
-    summarize(&allowed.carve_out_of(&ranges), &mut pieces);
-    (
-        touched.into_iter().map(network_string).collect(),
-        pieces.into_iter().map(network_string).collect(),
-    )
+    let mut touched: Vec<usize> = allowed
+        .iter()
+        .filter_map(|(first, last)| policy.overlapping(first, last))
+        .flatten()
+        .collect();
+    touched.sort_unstable();
+    touched.dedup();
+    touched
+        .into_iter()
+        .map(|index| {
+            let mut networks = Vec::new();
+            for piece in allowed.carve_out_of([policy.get(index)]) {
+                if !networks.is_empty() {
+                    networks.push(b',');
+                }
+                write_range(&mut networks, piece);
+            }
+            (base + index, networks)
+        })
+        .collect()
 }
 
-/// The effective set of denied networks after applying allow rules.
+/// The effective set of denied networks after applying allow rules, as the smallest set of networks covering
+/// them, in numeric order with IPv4 before IPv6.
 ///
 /// Build it once and reuse it for as long as its input does not change. render_excluding() returns the
 /// comma-separated block list with additional allowed networks removed.
@@ -197,12 +226,12 @@ fn carve_networks<A: addr::Addr>(networks: &Networks<A>, allowed: &[(A, A)]) -> 
 ///     TypeError: For an entry that is neither a string nor an (ip, cidr) pair
 #[pyclass(frozen, module = "netpolicy")]
 struct Policy {
-    v4: Networks<u32>,
-    v6: Networks<u128>,
+    /// The denied addresses without the allowed ones, as sorted ranges that do not touch
+    v4: Merged<u32>,
+    v6: Merged<u128>,
     formatted: Py<PyString>,
-    /// Where each network starts in `formatted`
+    /// Where the networks of each range start in `formatted`, IPv4 ranges first
     offsets: Vec<u32>,
-    range_count: usize,
     skipped: Py<PyTuple>,
 }
 
@@ -219,28 +248,30 @@ impl Policy {
         let mut denied = Ranges::default();
         let mut skipped: Skipped<'py> = Vec::new();
         if let Some(deny) = deny {
-            parse_networks(py, deny, &mut denied, skip_invalid_deny.then_some(&mut skipped))?;
+            parse_networks(
+                py,
+                deny,
+                &mut denied,
+                skip_invalid_deny.then_some(&mut skipped),
+            )?;
         }
         let mut allowed = Ranges::default();
         if let Some(allow) = allow {
             parse_networks(py, allow, &mut allowed, None)?;
         }
 
-        let (v4, v6, rendered, range_count) = py.detach(move || {
-            let remaining_v4 = Merged::new(&allowed.v4).carve_out_of(&denied.v4);
-            drop(denied.v4);
-            let remaining_v6 = Merged::new(&allowed.v6).carve_out_of(&denied.v6);
-            let range_count = remaining_v4.len() + remaining_v6.len();
-            let (v4, v6) = (networks_of(&remaining_v4), networks_of(&remaining_v6));
-            let rendered = render(v4.sorted(), v6.sorted());
-            (v4, v6, rendered, range_count)
+        let (v4, v6, rendered) = py.detach(move || {
+            let v4 = Merged::new(denied.v4).without(&Merged::new(allowed.v4));
+            let v6 = Merged::new(denied.v6).without(&Merged::new(allowed.v6));
+            let rendered = render(&v4, &v6);
+            (v4, v6, rendered)
         });
+        let text = std::str::from_utf8(&rendered.text).expect("rendered networks are ASCII");
         Ok(Policy {
             v4,
             v6,
-            formatted: PyString::new(py, &rendered.text).unbind(),
+            formatted: PyString::new(py, text).unbind(),
             offsets: rendered.offsets,
-            range_count,
             skipped: PyTuple::new(py, skipped)?.unbind(),
         })
     }
@@ -260,22 +291,20 @@ impl Policy {
         if !self.v4.overlaps_any(&allowed.v4) && !self.v6.overlaps_any(&allowed.v6) {
             return Ok(self.formatted.clone_ref(py));
         }
-        // Only the networks the allowed ranges touch change, so the rendered policy is patched instead of
-        // rendered again. Carving the allowed ranges out of those networks gives the same networks as carving
-        // all allowed ranges at once, because summarizing a range gives its biggest aligned blocks, and cutting
-        // a range never merges blocks.
-        let (mut removed, mut added) = carve_networks(&self.v4, &allowed.v4);
-        let (removed_v6, added_v6) = carve_networks(&self.v6, &allowed.v6);
-        removed.extend(removed_v6);
-        added.extend(added_v6);
-        let formatted = splice(self.formatted.bind(py).to_str()?, &self.offsets, &removed, added);
-        Ok(PyString::new(py, &formatted).unbind())
+        // Only the ranges the allowed ranges touch change, and what is left of a range stays in its place in
+        // the numeric order, so the rendered policy is patched instead of rendered again
+        let mut replacements = carve_touched(&self.v4, allowed.v4, 0);
+        replacements.extend(carve_touched(&self.v6, allowed.v6, self.v4.len()));
+        let text = self.formatted.bind(py).to_str()?;
+        let formatted = splice(text.as_bytes(), &self.offsets, &replacements).join(&b","[..]);
+        let formatted = std::str::from_utf8(&formatted).expect("rendered networks are ASCII");
+        Ok(PyString::new(py, formatted).unbind())
     }
 
     /// The number of stored ranges, before they are summarized into networks.
     #[getter]
     fn range_count(&self) -> usize {
-        self.range_count
+        self.v4.len() + self.v6.len()
     }
 
     /// Deny entries skipped by skip_invalid_deny, each as an (entry, ValueError message) tuple, in input

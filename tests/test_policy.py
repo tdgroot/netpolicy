@@ -9,7 +9,7 @@ import pytest
 
 from netpolicy import Policy
 
-from reference import dense_dataset, reference_policy
+from reference import dense_dataset, reference_policy, string_sorted_policy
 
 
 def test_format_matches_ipaddress_including_mapped_addresses() -> None:
@@ -56,12 +56,34 @@ def test_bare_string_and_pair_inputs() -> None:
     assert Policy(deny=[], allow=("1.2.3.4", 32)).render_excluding() == ""
 
 
-def test_ipv6_networks_sort_between_ipv4_networks_like_strings() -> None:
-    deny = [
-        "1.1.1.1", "2.0.0.1", "20.1.1.1", "200.1.1.1", "201.1.1.1", "25.0.0.0/8", "255.1.1.1", "9.9.9.9",
-        "2001:db8::", "20::1", "1::", "255::/16", "25::1", "3::", "::1", "a::", "200::", "2::5", "9::/120",
-    ]
-    assert Policy(deny=deny).render_excluding() == reference_policy(deny, [])
+def test_numeric_order_with_ipv4_before_ipv6() -> None:
+    deny = ["10.0.0.1", "9.0.0.1", "2001:db8::", "::1", "2.0.0.0/8", "200.1.1.1", "20::1"]
+    assert Policy(deny=deny).render_excluding() == "2.0.0.0/8,9.0.0.1,10.0.0.1,200.1.1.1,::1,20::1,2001:db8::"
+
+
+def test_nested_and_touching_networks_merge() -> None:
+    assert Policy(deny=["1.2.2.0/24", "1.2.3.0/24", "1.2.3.4"]).render_excluding() == "1.2.2.0/23"
+    assert Policy(deny=["1.2.3.4", "1.2.3.5", "1.2.3.6"]).render_excluding() == "1.2.3.4/31,1.2.3.6"
+
+
+def collapsed(rendered: str) -> str:
+    """The smallest set of networks covering the same addresses, IPv4 first, in numeric order"""
+    networks = [ipaddress.ip_network(network) for network in rendered.split(",") if network]
+    result = []
+    for version in (4, 6):
+        for network in ipaddress.collapse_addresses(n for n in networks if n.version == version):
+            result.append(str(network.network_address) if network.num_addresses == 1 else str(network))
+    return ",".join(result)
+
+
+@pytest.mark.parametrize("seed", range(300))
+def test_covers_the_same_addresses_as_the_string_sorted_format(seed: int) -> None:
+    ips, deny, allow, allowlists = dense_dataset(seed)
+    deny_items = [*ips, *deny]
+    policy = Policy(deny=deny_items, allow=[*allow])
+    for allowed in allowlists:
+        old = string_sorted_policy(deny_items, [*allow, *allowed])
+        assert policy.render_excluding(allowed) == collapsed(old)
 
 
 def test_render_excluding_nested_and_duplicate_networks() -> None:
