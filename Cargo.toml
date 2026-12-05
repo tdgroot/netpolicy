@@ -6,7 +6,6 @@ rust-version = "1.85"
 description = "Compiles IP deny and allow rules into an effective network policy"
 authors = ["Timon de Groot <tdegroot96@gmail.com>"]
 license = "MIT"
-homepage = "https://github.com/tdgroot/netpolicy"
 repository = "https://github.com/tdgroot/netpolicy"
 publish = false
 
