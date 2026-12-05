@@ -8,9 +8,11 @@ use pyo3::pybacked::PyBackedStr;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 
 mod addr;
+mod parse;
 mod ranges;
 
-use addr::{Parsed, parse_fast, parse_pair_fast, parse_v4};
+use addr::Addr;
+use parse::{Parsed, parse_fast, parse_pair_fast, parse_v4};
 use ranges::{RangeSet, join_into, joined_len, render, splice, write_range};
 
 /// Ranges of both IP versions
@@ -29,8 +31,8 @@ impl Ranges {
     }
 }
 
-/// Unusual input like netmask notation or scope IDs, and invalid input, goes through ipaddress itself, so
-/// what is accepted and the ValueError raised are exactly the same as ipaddress.ip_network(ip, strict=False)
+/// Unusual input like netmask notation or scope IDs, and invalid input, goes through `ipaddress` itself, so
+/// what is accepted and the `ValueError` raised are exactly the same as `ipaddress.ip_network(ip, strict=False)`
 fn parse_with_ipaddress(py: Python<'_>, ip: &str) -> PyResult<Parsed> {
     let kwargs = PyDict::new(py);
     kwargs.set_item("strict", false)?;
@@ -44,7 +46,7 @@ fn parse_with_ipaddress(py: Python<'_>, ip: &str) -> PyResult<Parsed> {
     })
 }
 
-fn parse(py: Python<'_>, ip: &str) -> PyResult<Parsed> {
+fn parse_network(py: Python<'_>, ip: &str) -> PyResult<Parsed> {
     match parse_fast(ip) {
         Some(parsed) => Ok(parsed),
         None => parse_with_ipaddress(py, ip),
@@ -54,17 +56,17 @@ fn parse(py: Python<'_>, ip: &str) -> PyResult<Parsed> {
 fn parse_pair(py: Python<'_>, ip: &str, cidr: i64) -> PyResult<Parsed> {
     match parse_pair_fast(ip, cidr) {
         Some(parsed) => Ok(parsed),
-        None => parse(py, &format!("{ip}/{cidr}")),
+        None => parse_network(py, &format!("{ip}/{cidr}")),
     }
 }
 
-/// Invalid entries that were skipped, each as an (entry, ValueError message) tuple
+/// Invalid entries that were skipped, each as an `(entry, ValueError message)` tuple
 type Skipped<'py> = Vec<Bound<'py, PyTuple>>;
 
-/// Adds a parsed network to `into`. When `skipped` is given, a ValueError is recorded there together with
-/// the entry instead of being raised. Other errors, like the TypeError for an entry of the wrong type, are
+/// Adds a parsed network to `into`. When `skipped` is given, a `ValueError` is recorded there together with
+/// the entry instead of being raised. Other errors, like the `TypeError` for an entry of the wrong type, are
 /// always raised.
-fn collect<'py>(
+fn add_parsed<'py>(
     py: Python<'py>,
     parsed: PyResult<Parsed>,
     entry: impl FnOnce() -> Bound<'py, PyAny>,
@@ -104,7 +106,7 @@ fn parse_joined<'py>(
             continue;
         }
         let entry = || PyString::new(py, network).into_any();
-        collect(py, parse(py, network), entry, into, skipped.as_deref_mut())?;
+        add_parsed(py, parse_network(py, network), entry, into, skipped.as_deref_mut())?;
     }
     Ok(())
 }
@@ -126,16 +128,16 @@ fn parse_entry<'py>(
         if memchr::memchr(b',', text.as_bytes()).is_some() {
             return parse_joined(py, text, into, skipped);
         }
-        let parsed = parse(py, text);
-        return collect(py, parsed, move || entry, into, skipped);
+        let parsed = parse_network(py, text);
+        return add_parsed(py, parsed, move || entry, into, skipped);
     }
     let parsed = match entry.extract::<(PyBackedStr, i64)>() {
         Ok((ip, cidr)) => parse_pair(py, &ip, cidr),
-        Err(_) => Err(PyTypeError::new_err(format!(
-            "expected an IP/network string or an (ip, cidr) pair, got {entry:?}"
-        ))),
+        Err(_) => {
+            Err(PyTypeError::new_err(format!("expected an IP/network string or an (ip, cidr) pair, got {entry:?}")))
+        }
     };
-    collect(py, parsed, move || entry, into, skipped)
+    add_parsed(py, parsed, move || entry, into, skipped)
 }
 
 /// Parses a network, an (ip, cidr) pair, or an iterable of those into ranges. Any string may contain
@@ -150,7 +152,7 @@ fn parse_networks<'py>(
         return parse_joined(py, &joined, into, skipped);
     }
     if let Ok((ip, cidr)) = networks.extract::<(PyBackedStr, i64)>() {
-        return collect(py, parse_pair(py, &ip, cidr), || networks.clone(), into, skipped);
+        return add_parsed(py, parse_pair(py, &ip, cidr), || networks.clone(), into, skipped);
     }
     if let Ok(list) = networks.cast::<PyList>() {
         into.v4.reserve(list.len());
@@ -167,7 +169,7 @@ fn parse_networks<'py>(
 
 /// The ranges of `policy` the allowed ranges touch, each as its index plus `base` and the networks covering
 /// what is left of it, in increasing order of index
-fn carve_touched<A: addr::Addr>(policy: &RangeSet<A>, allowed: Vec<(A, A)>, base: usize) -> Vec<(usize, Vec<u8>)> {
+fn carve_touched<A: Addr>(policy: &RangeSet<A>, allowed: Vec<(A, A)>, base: usize) -> Vec<(usize, Vec<u8>)> {
     if allowed.is_empty() {
         return Vec::new();
     }
@@ -258,11 +260,7 @@ impl Policy {
     /// Returns the policy as a comma-separated block list in ASCII bytes, with the given allowed IPs and networks
     /// removed. Allowed networks that do not overlap the policy leave the result unchanged.
     #[pyo3(signature = (allowlist=None))]
-    fn render_excluding(
-        &self,
-        py: Python<'_>,
-        allowlist: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Py<PyBytes>> {
+    fn render_excluding(&self, py: Python<'_>, allowlist: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyBytes>> {
         let mut allowed = Ranges::default();
         if let Some(allowlist) = allowlist {
             parse_networks(py, allowlist, &mut allowed, None)?;

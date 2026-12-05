@@ -46,5 +46,7 @@ You need Rust 1.85 or newer and [uv](https://docs.astral.sh/uv/).
 uv sync --extra test          # creates .venv, builds the extension and installs pytest
 uv run pytest tests           # parity tests against the ipaddress reference implementation
 cargo test --lib              # Rust unit tests
+cargo fmt                     # formats with the settings in rustfmt.toml
+cargo clippy --all-targets    # lints, CI fails on any warning
 uv run python bench/bench_policy.py   # timings on a production shaped data set
 ```

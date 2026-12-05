@@ -40,7 +40,7 @@ impl<A: Addr> RangeSet<A> {
             while index < ends.len() && ends[index] < bucket_start {
                 index += 1;
             }
-            buckets.push(index as u32);
+            buckets.push(u32::try_from(index).expect("fewer than 2^32 ranges"));
         }
         RangeSet { starts, ends, buckets }
     }
@@ -79,7 +79,7 @@ impl<A: Addr> RangeSet<A> {
         ranges.iter().any(|&(first, last)| self.overlaps(first, last))
     }
 
-    /// Index range of the ranges overlapping first..=last
+    /// Index range of the ranges overlapping `first..=last`
     #[inline]
     pub fn overlapping(&self, first: A, last: A) -> Option<std::ops::RangeInclusive<usize>> {
         let lowest = self.first_ending_from(first);
@@ -110,14 +110,12 @@ impl<A: Addr> RangeSet<A> {
                 if self.starts[i] > cursor {
                     remaining.push((cursor, self.starts[i].dec()));
                 }
-                match self.ends[i].checked_inc() {
-                    Some(next) => cursor = cursor.max(next),
-                    None => {
-                        // Excluded up to the top of the address space, nothing after it remains
-                        reaches_end = true;
-                        break;
-                    }
-                }
+                let Some(next) = self.ends[i].checked_inc() else {
+                    // Excluded up to the top of the address space, nothing after it remains
+                    reaches_end = true;
+                    break;
+                };
+                cursor = cursor.max(next);
             }
             if !reaches_end && cursor <= last {
                 remaining.push((cursor, last));
@@ -133,15 +131,15 @@ impl<A: Addr> RangeSet<A> {
     }
 }
 
-/// Appends the smallest set of networks covering first..=last, comma-separated, like
-/// ipaddress.summarize_address_range. A network holding one address is written as a plain IP.
+/// Appends the smallest set of networks covering `first..=last`, comma-separated, like
+/// `ipaddress.summarize_address_range`. A network holding one address is written as a plain IP.
 pub fn write_range<A: Addr>(out: &mut Vec<u8>, (mut first, last): (A, A)) {
     loop {
         let host_bits = A::block_host_bits(first, last);
-        first.write(out);
+        first.write_to(out);
         if host_bits != 0 {
             out.push(b'/');
-            push_decimal(out, A::BITS - host_bits);
+            push_decimal(out, u8::try_from(A::BITS - host_bits).expect("prefix lengths are at most 128"));
         }
         let block_last = A::block_last(first, host_bits);
         match block_last.checked_inc() {
@@ -165,7 +163,7 @@ fn render_into<A: Addr>(ranges: &RangeSet<A>, rendered: &mut Rendered) {
         if !rendered.text.is_empty() {
             rendered.text.push(b',');
         }
-        rendered.offsets.push(rendered.text.len() as u32);
+        rendered.offsets.push(u32::try_from(rendered.text.len()).expect("rendered policy under 4 GiB"));
         write_range(&mut rendered.text, range);
     }
 }

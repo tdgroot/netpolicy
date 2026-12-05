@@ -1,4 +1,4 @@
-//! Integer address math shared by IPv4 (u32) and IPv6 (u128), plus parsing and formatting.
+//! Integer address math shared by IPv4 (`u32`) and IPv6 (`u128`), plus formatting and sorting.
 use std::io::Write;
 use std::net::Ipv6Addr;
 
@@ -10,13 +10,13 @@ pub trait Addr: Copy + Ord + Send + Sync + 'static {
     /// First and last address of the network with the given prefix length, host bits dropped
     fn network(self, prefix: u32) -> (Self, Self);
     /// Host bits of the biggest network starting at `first` which is aligned on its size and ends at or
-    /// before `last`. Same rule as ipaddress.summarize_address_range.
+    /// before `last`. Same rule as `ipaddress.summarize_address_range`.
     fn block_host_bits(first: Self, last: Self) -> u32;
-    /// Last address of the network of 2^host_bits addresses starting at `first`
+    /// Last address of the network of `2^host_bits` addresses starting at `first`
     fn block_last(first: Self, host_bits: u32) -> Self;
-    /// Appends the address formatted like Python's str(ipaddress.ip_address(...))
-    fn write(self, out: &mut Vec<u8>);
-    /// Which of the 2^BUCKET_BITS equal slices of the address space this address falls in
+    /// Appends the address formatted like Python's `str(ipaddress.ip_address(...))`
+    fn write_to(self, out: &mut Vec<u8>);
+    /// Which of the `2^BUCKET_BITS` equal slices of the address space this address falls in
     fn bucket(self) -> usize;
     /// First address of a bucket
     fn bucket_start(bucket: usize) -> Self;
@@ -24,7 +24,7 @@ pub trait Addr: Copy + Ord + Send + Sync + 'static {
     fn sort_ranges(ranges: &mut Vec<(Self, Self)>);
 }
 
-/// The address space is split in 2^BUCKET_BITS slices to narrow down binary searches
+/// The address space is split in `2^BUCKET_BITS` slices to narrow down binary searches
 pub const BUCKET_BITS: u32 = 12;
 
 macro_rules! impl_addr_math {
@@ -51,11 +51,7 @@ macro_rules! impl_addr_math {
         fn block_host_bits(first: Self, last: Self) -> u32 {
             let alignment = if first == 0 { <$t>::BITS } else { first.trailing_zeros() };
             let span = last - first;
-            let fits = if span == <$t>::MAX {
-                <$t>::BITS
-            } else {
-                <$t>::BITS - 1 - (span + 1).leading_zeros()
-            };
+            let fits = if span == <$t>::MAX { <$t>::BITS } else { <$t>::BITS - 1 - (span + 1).leading_zeros() };
             alignment.min(fits)
         }
 
@@ -98,7 +94,7 @@ impl Addr for u32 {
     impl_addr_math!(u32);
 
     #[inline]
-    fn write(self, out: &mut Vec<u8>) {
+    fn write_to(self, out: &mut Vec<u8>) {
         // Built on the stack with fixed size copies, then appended in one go
         let mut buf = [0u8; 16];
         let mut len = 0;
@@ -113,8 +109,7 @@ impl Addr for u32 {
     fn sort_ranges(ranges: &mut Vec<(Self, Self)>) {
         // Packed into one integer with the first address on top, so a radix sort over the top half orders
         // them by first address
-        let mut keys: Vec<u64> =
-            ranges.iter().map(|&(first, last)| u64::from(first) << 32 | u64::from(last)).collect();
+        let mut keys: Vec<u64> = ranges.iter().map(|&(first, last)| u64::from(first) << 32 | u64::from(last)).collect();
         radix_sort_by_high_half(&mut keys);
         ranges.clear();
         ranges.extend(keys.into_iter().map(|key| ((key >> 32) as u32, key as u32)));
@@ -125,7 +120,7 @@ impl Addr for u128 {
     impl_addr_math!(u128);
 
     #[inline]
-    fn write(self, out: &mut Vec<u8>) {
+    fn write_to(self, out: &mut Vec<u8>) {
         // Rust compresses the longest run of zero groups and prints IPv4-mapped addresses as
         // ::ffff:a.b.c.d, which matches Python 3.13 and newer. The test suite checks this against ipaddress.
         write!(out, "{}", Ipv6Addr::from(self)).expect("writing to a Vec cannot fail");
@@ -165,94 +160,11 @@ pub fn radix_sort_by_high_half(keys: &mut Vec<u64>) {
     }
 }
 
-/// Appends a number up to 255
+/// Appends a number in decimal
 #[inline]
-pub fn push_decimal(out: &mut Vec<u8>, n: u32) {
-    let (digits, count) = &DECIMALS[n as usize];
+pub fn push_decimal(out: &mut Vec<u8>, n: u8) {
+    let (digits, count) = &DECIMALS[usize::from(n)];
     out.extend_from_slice(&digits[..*count as usize]);
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Parsed {
-    V4(u32, u32),
-    V6(u128, u128),
-}
-
-/// Dotted quad parser. Rejects leading zeros and anything that is not exactly four octets, like ipaddress.
-/// Anything else, like a prefix length or an IPv6 address, stops it at the first unexpected byte, so it
-/// doubles as a single pass fast path for plain IPv4 addresses.
-pub fn parse_v4(s: &[u8]) -> Option<u32> {
-    let (mut ip, mut octet, mut digits, mut dots) = (0u32, 0u32, 0u32, 0u32);
-    for &b in s {
-        match b {
-            b'0'..=b'9' => {
-                if digits == 1 && octet == 0 {
-                    return None;
-                }
-                octet = octet * 10 + u32::from(b - b'0');
-                if octet > 255 {
-                    return None;
-                }
-                digits += 1;
-            }
-            b'.' if digits > 0 && dots < 3 => {
-                ip = ip << 8 | octet;
-                (octet, digits, dots) = (0, 0, dots + 1);
-            }
-            _ => return None,
-        }
-    }
-    (dots == 3 && digits > 0).then_some(ip << 8 | octet)
-}
-
-/// Parses plain addresses and networks with a numeric prefix length. Returns None for anything else,
-/// including invalid input, so the caller can hand it to ipaddress, which decides what is valid and raises
-/// its own ValueError. This keeps accepted input and error messages identical to ipaddress.
-pub fn parse_fast(s: &str) -> Option<Parsed> {
-    let (address, prefix) = match s.split_once('/') {
-        Some((address, prefix)) => {
-            if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            (address, Some(prefix.parse::<u32>().ok()?))
-        }
-        None => (s, None),
-    };
-    if address.contains(':') {
-        let prefix = prefix.unwrap_or(128);
-        if prefix > 128 {
-            return None;
-        }
-        let (first, last) = u128::from(address.parse::<Ipv6Addr>().ok()?).network(prefix);
-        Some(Parsed::V6(first, last))
-    } else {
-        let prefix = prefix.unwrap_or(32);
-        if prefix > 32 {
-            return None;
-        }
-        let (first, last) = parse_v4(address.as_bytes())?.network(prefix);
-        Some(Parsed::V4(first, last))
-    }
-}
-
-/// Fast path for an (ip, cidr) pair with a plain address and a prefix length in range. Returns None for
-/// anything else, which the caller parses as the "ip/cidr" string instead, so results do not change.
-pub fn parse_pair_fast(ip: &str, cidr: i64) -> Option<Parsed> {
-    if ip.contains('/') {
-        return None;
-    }
-    let prefix = u32::try_from(cidr).ok()?;
-    match parse_fast(ip)? {
-        Parsed::V4(address, _) if prefix <= 32 => {
-            let (first, last) = address.network(prefix);
-            Some(Parsed::V4(first, last))
-        }
-        Parsed::V6(address, _) if prefix <= 128 => {
-            let (first, last) = address.network(prefix);
-            Some(Parsed::V6(first, last))
-        }
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -263,7 +175,7 @@ mod tests {
     fn writes_like_std() {
         for address in [0u32, 1, 0x0a000001, 0x7f000001, 0xc0a80164, 0xffffffff, 0x01020304, 0x640a6409] {
             let mut out = Vec::new();
-            address.write(&mut out);
+            address.write_to(&mut out);
             assert_eq!(String::from_utf8(out).unwrap(), std::net::Ipv4Addr::from(address).to_string());
         }
     }
@@ -286,15 +198,6 @@ mod tests {
     }
 
     #[test]
-    fn pair_fast_path() {
-        assert_eq!(parse_pair_fast("1.2.3.4", 24), Some(Parsed::V4(0x01020300, 0x010203ff)));
-        assert_eq!(parse_pair_fast("::1", 128), Some(Parsed::V6(1, 1)));
-        for (ip, cidr) in [("1.2.3.4", 33), ("1.2.3.4", -1), ("1.2.3.0/24", 24), ("nope", 8), ("::1", 129)] {
-            assert_eq!(parse_pair_fast(ip, cidr), None, "{ip}/{cidr}");
-        }
-    }
-
-    #[test]
     fn network_edges() {
         assert_eq!(0x01020304u32.network(24), (0x01020300, 0x010203ff));
         assert_eq!(0x01020304u32.network(32), (0x01020304, 0x01020304));
@@ -310,14 +213,5 @@ mod tests {
         assert_eq!(u32::block_host_bits(4, 8), 2);
         assert_eq!(u128::block_host_bits(0, u128::MAX), 128);
         assert_eq!(u128::block_last(16, 0), 16);
-    }
-
-    #[test]
-    fn parsing() {
-        assert_eq!(parse_fast("1.2.3.4"), Some(Parsed::V4(0x01020304, 0x01020304)));
-        assert_eq!(parse_fast("1.2.3.4/24"), Some(Parsed::V4(0x01020300, 0x010203ff)));
-        for bad in ["01.2.3.4", "1.2.3", "1.2.3.4/33", "1.2.3.4/", "1.2.3.4/+1", "1.2.3.4/255.0.0.0", " 1.2.3.4"] {
-            assert_eq!(parse_fast(bad), None, "{bad}");
-        }
     }
 }
