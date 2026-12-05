@@ -10,6 +10,12 @@ on:
 permissions:
   contents: read
 
+env:
+  # Use uv's managed Pythons so every runner tests the same patch release.
+  # The macos-15 image ships Python 3.12.10, whose ipaddress formats
+  # IPv4-mapped IPv6 addresses differently than 3.12.11+ and 3.13+.
+  UV_PYTHON_PREFERENCE: only-managed
+
 jobs:
   build:
     name: build ${{ matrix.platform.name }}
@@ -49,6 +55,11 @@ jobs:
           target: ${{ matrix.platform.target }}
           args: --release --out dist
           manylinux: 2_28
+        env:
+          # The manylinux_2_28 cross image ships binutils 2.30, which doesn't
+          # know the AArch64 GNU property note in Rust's compiler_builtins.
+          # The warning is harmless, so keep it out of the build log.
+          RUSTFLAGS: ${{ matrix.platform.name == 'linux-aarch64' && '-A linker_messages' || '' }}
 
       - uses: actions/upload-artifact@v6
         with:
