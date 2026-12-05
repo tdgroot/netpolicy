@@ -8,11 +8,25 @@ description = "Compiles IP deny and allow rules into an effective network policy
 readme = "README.md"
 requires-python = ">=3.12"
 dynamic = ["version"]
+license = "MIT"
+license-files = ["LICENSE.md"]
+authors = [
+    {name = "Timon de Groot", email = "tdegroot96@gmail.com"},
+]
+keywords = ["ip", "network", "policy", "blocklist", "firewall"]
 classifiers = [
+    "Intended Audience :: Developers",
     "Programming Language :: Rust",
     "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Internet",
+    "Topic :: System :: Networking",
     "Typing :: Typed",
 ]
+
+[project.urls]
+Homepage = "https://github.com/tdgroot/netpolicy"
+Repository = "https://github.com/tdgroot/netpolicy"
+Issues = "https://github.com/tdgroot/netpolicy/issues"
 
 [project.optional-dependencies]
 test = ["pytest"]
