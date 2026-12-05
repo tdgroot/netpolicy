@@ -105,3 +105,10 @@ def test_comma_separated_string_with_every_kind_of_entry() -> None:
     policy = Policy(deny=",".join(items), skip_invalid_deny=True)
     assert policy.render_excluding() == reference_policy(items[:-1], [])
     assert [entry for entry, _ in policy.skipped] == ["01.2.3.4"]
+
+
+def test_comma_separated_strings_inside_iterables() -> None:
+    flat_deny = ["1.2.3.4", "5.6.7.8", ("9.9.9.0", 24), "10.0.0.1", "2001:db8::1"]
+    flat_allow = ["9.9.9.5", "9.9.9.6", "10.0.0.1", "5.6.7.8"]
+    policy = Policy(deny=["1.2.3.4,5.6.7.8", ("9.9.9.0", 24), "10.0.0.1,2001:db8::1"], allow=["9.9.9.5,9.9.9.6"])
+    assert policy.render_excluding(["10.0.0.1,5.6.7.8"]) == reference_policy(flat_deny, flat_allow)

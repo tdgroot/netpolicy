@@ -12,8 +12,8 @@ class Policy:
     Build it once and reuse it for as long as its input does not change. render_excluding() returns the
     comma-separated block list with additional allowed networks removed.
 
-    deny and allow accept IP addresses, CIDR networks, and (ip, cidr) pairs. A bare string may contain
-    comma-separated networks. Raises ValueError for any IP or network
+    deny and allow accept IP addresses, CIDR networks, and (ip, cidr) pairs. Any string may contain
+    comma-separated networks, also inside an iterable. Raises ValueError for any IP or network
     ipaddress.ip_network(ip, strict=False) does not accept.
 
     With skip_invalid_deny, invalid deny entries are skipped and listed in skipped instead. Invalid allow

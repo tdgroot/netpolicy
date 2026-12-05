@@ -93,12 +93,19 @@ def main() -> None:
     cases = [
         ("build from comma-separated feed", lambda: Policy(deny=joined, allow=allow)),
         ("build from list of strings", lambda: Policy(deny=[*feed, *deny], allow=allow)),
+        ("build from feed + rules, split first", lambda: Policy(deny=[*joined.split(","), *deny], allow=allow)),
+        ("build from feed + rules in one list", lambda: Policy(deny=[joined, *deny], allow=allow)),
         ("render, allowlist not overlapping", lambda: policy.render_excluding(quiet)),
         ("render, allowlist overlapping", lambda: policy.render_excluding(overlapping)),
     ]
     print(f"{len(feed)} feed entries, {len(deny)} deny rules, {len(allow)} allow rules")
     for name, fn in cases:
-        fn()
+        try:
+            fn()
+        except ValueError:
+            # Versions before 0.3 only split a comma-separated string passed on its own
+            print(f"{name:36} not supported")
+            continue
         best, median = timed(fn, args.rounds)
         print(f"{name:36} best {best:8.3f} ms   median {median:8.3f} ms")
 

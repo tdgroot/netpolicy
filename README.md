@@ -2,7 +2,7 @@
 
 Compiles deny and allow rules into an effective network policy. Written in Rust with PyO3.
 
-`deny` and `allow` accept IP addresses, CIDR networks, and `(ip, cidr)` pairs. Pass a single string or pair, or an iterable of them. A bare string may contain comma-separated networks. Allowed ranges are carved out of the denied ones. What remains is summarized into the smallest possible set of networks, in numeric order with IPv4 before IPv6, and joined with commas. Networks inside other denied networks, or next to them, merge into one.
+`deny` and `allow` accept IP addresses, CIDR networks, and `(ip, cidr)` pairs. Pass a single string or pair, or an iterable of them. Any string may contain comma-separated networks, so a comma-separated feed and a list of rules go in one call: `Policy(deny=[feed, *rules])`. Allowed ranges are carved out of the denied ones. What remains is summarized into the smallest possible set of networks, in numeric order with IPv4 before IPv6, and joined with commas. Networks inside other denied networks, or next to them, merge into one.
 
 ```python
 from netpolicy import Policy

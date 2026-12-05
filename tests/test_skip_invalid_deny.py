@@ -55,3 +55,9 @@ def test_skip_invalid_deny_matches_reference_without_invalid_entries(seed: int) 
     assert policy.skipped == tuple((item, ipaddress_error(item)) for item in deny_items if item in invalid)
     for allowed in allowlists:
         assert policy.render_excluding(allowed) == reference_policy(valid, [*allow, *allowed])
+
+
+def test_skip_invalid_deny_in_comma_separated_list_item() -> None:
+    policy = Policy(deny=["1.2.3.4,nope", "10.0.0.0/8,", "5.6.7.8/33"], skip_invalid_deny=True)
+    assert policy.render_excluding() == "1.2.3.4,10.0.0.0/8"
+    assert policy.skipped == (("nope", ipaddress_error("nope")), ("5.6.7.8/33", ipaddress_error("5.6.7.8/33")))

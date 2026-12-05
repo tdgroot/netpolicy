@@ -27,6 +27,7 @@ impl Ranges {
             Parsed::V6(first, last) => self.v6.push((first, last)),
         }
     }
+
 }
 
 /// Unusual input like netmask notation or scope IDs, and invalid input, goes through ipaddress itself, so
@@ -34,19 +35,10 @@ impl Ranges {
 fn parse_with_ipaddress(py: Python<'_>, ip: &str) -> PyResult<Parsed> {
     let kwargs = PyDict::new(py);
     kwargs.set_item("strict", false)?;
-    let network = py
-        .import("ipaddress")?
-        .getattr("ip_network")?
-        .call((ip,), Some(&kwargs))?;
+    let network = py.import("ipaddress")?.getattr("ip_network")?.call((ip,), Some(&kwargs))?;
     let version: u8 = network.getattr("version")?.extract()?;
-    let first: u128 = network
-        .getattr("network_address")?
-        .call_method0("__int__")?
-        .extract()?;
-    let last: u128 = network
-        .getattr("broadcast_address")?
-        .call_method0("__int__")?
-        .extract()?;
+    let first: u128 = network.getattr("network_address")?.call_method0("__int__")?.extract()?;
+    let last: u128 = network.getattr("broadcast_address")?.call_method0("__int__")?.extract()?;
     Ok(match version {
         4 => Parsed::V4(first as u32, last as u32),
         _ => Parsed::V6(first, last),
@@ -103,7 +95,34 @@ fn collect<'py>(
     Ok(())
 }
 
-/// Parses a network, an (ip, cidr) pair, or an iterable of those into ranges. A bare string may contain
+/// Parses comma-separated networks. When `skipped` is given, invalid networks are recorded there instead of
+/// raising, each as the network itself.
+fn parse_joined<'py>(
+    py: Python<'py>,
+    joined: &str,
+    into: &mut Ranges,
+    mut skipped: Option<&mut Skipped<'py>>,
+) -> PyResult<()> {
+    // The shortest entry is "1.2.3.4," at 8 bytes, so this never needs to grow for IPv4
+    into.v4.reserve(joined.len() / 8 + 1);
+    let mut start = 0;
+    for end in memchr::memchr_iter(b',', joined.as_bytes()).chain([joined.len()]) {
+        let network = &joined[start..end];
+        start = end + 1;
+        if network.is_empty() {
+            continue;
+        }
+        if let Some(address) = parse_v4(network.as_bytes()) {
+            into.v4.push((address, address));
+            continue;
+        }
+        let entry = || PyString::new(py, network).into_any();
+        collect(py, parse(py, network), entry, into, skipped.as_deref_mut())?;
+    }
+    Ok(())
+}
+
+/// Parses a network, an (ip, cidr) pair, or an iterable of those into ranges. Any string may contain
 /// comma-separated networks. When `skipped` is given, invalid networks are recorded there instead of raising.
 fn parse_networks<'py>(
     py: Python<'py>,
@@ -112,54 +131,26 @@ fn parse_networks<'py>(
     mut skipped: Option<&mut Skipped<'py>>,
 ) -> PyResult<()> {
     if let Ok(joined) = networks.extract::<PyBackedStr>() {
-        // The shortest entry is "1.2.3.4," at 8 bytes, so this never needs to grow for IPv4
-        into.v4.reserve(joined.len() / 8 + 1);
-        let mut start = 0;
-        for end in memchr::memchr_iter(b',', joined.as_bytes()).chain([joined.len()]) {
-            let network = &joined[start..end];
-            start = end + 1;
-            if network.is_empty() {
-                continue;
-            }
-            if let Some(address) = parse_v4(network.as_bytes()) {
-                into.v4.push((address, address));
-                continue;
-            }
-            let entry = || PyString::new(py, network).into_any();
-            collect(py, parse(py, network), entry, into, skipped.as_deref_mut())?;
-        }
-        return Ok(());
+        return parse_joined(py, &joined, into, skipped);
     }
     if let Ok((ip, cidr)) = networks.extract::<(PyBackedStr, i64)>() {
-        return collect(
-            py,
-            parse_pair(py, &ip, cidr),
-            || networks.clone(),
-            into,
-            skipped,
-        );
+        return collect(py, parse_pair(py, &ip, cidr), || networks.clone(), into, skipped);
     }
     if let Ok(list) = networks.cast::<PyList>() {
         into.v4.reserve(list.len());
     }
     let mut parse_item = |network: Bound<'py, PyAny>| {
-        // Plain IPv4 strings are by far the most common entry, so they skip the general extraction
-        if let Some(address) = network
-            .cast::<PyString>()
-            .ok()
-            .and_then(|text| text.to_str().ok())
-            .and_then(|text| parse_v4(text.as_bytes()))
-        {
-            into.v4.push((address, address));
-            return Ok(());
+        if let Some(text) = network.cast::<PyString>().ok().and_then(|text| text.to_str().ok()) {
+            // Plain IPv4 strings are by far the most common entry, so they skip the general extraction
+            if let Some(address) = parse_v4(text.as_bytes()) {
+                into.v4.push((address, address));
+                return Ok(());
+            }
+            if memchr::memchr(b',', text.as_bytes()).is_some() {
+                return parse_joined(py, text, into, skipped.as_deref_mut());
+            }
         }
-        collect(
-            py,
-            parse_network_item(py, &network),
-            move || network,
-            into,
-            skipped.as_deref_mut(),
-        )
+        collect(py, parse_network_item(py, &network), move || network, into, skipped.as_deref_mut())
     };
     if let Ok(list) = networks.cast::<PyList>() {
         for network in list.iter() {
@@ -175,20 +166,13 @@ fn parse_networks<'py>(
 
 /// The ranges of `policy` the allowed ranges touch, each as its index plus `base` and the networks covering
 /// what is left of it, in increasing order of index
-fn carve_touched<A: addr::Addr>(
-    policy: &Merged<A>,
-    allowed: Vec<(A, A)>,
-    base: usize,
-) -> Vec<(usize, Vec<u8>)> {
+fn carve_touched<A: addr::Addr>(policy: &Merged<A>, allowed: Vec<(A, A)>, base: usize) -> Vec<(usize, Vec<u8>)> {
     if allowed.is_empty() {
         return Vec::new();
     }
     let allowed = Merged::new(allowed);
-    let mut touched: Vec<usize> = allowed
-        .iter()
-        .filter_map(|(first, last)| policy.overlapping(first, last))
-        .flatten()
-        .collect();
+    let mut touched: Vec<usize> =
+        allowed.iter().filter_map(|(first, last)| policy.overlapping(first, last)).flatten().collect();
     touched.sort_unstable();
     touched.dedup();
     touched
@@ -214,7 +198,7 @@ fn carve_touched<A: addr::Addr>(
 ///
 /// Args:
 ///     deny: IPs, networks, or (ip, cidr) pairs to deny. A single string or pair is also accepted.
-///         A bare string may contain comma-separated networks.
+///         Any string may contain comma-separated networks, so a feed and rules fit in one list.
 ///     allow: IPs, networks, or (ip, cidr) pairs to never deny. Same shapes as deny.
 ///     skip_invalid_deny: Skip deny entries ipaddress rejects instead of raising, and list them in skipped.
 ///         Meant for external feeds, where one bad entry should not break the whole policy. Invalid allow
@@ -248,12 +232,7 @@ impl Policy {
         let mut denied = Ranges::default();
         let mut skipped: Skipped<'py> = Vec::new();
         if let Some(deny) = deny {
-            parse_networks(
-                py,
-                deny,
-                &mut denied,
-                skip_invalid_deny.then_some(&mut skipped),
-            )?;
+            parse_networks(py, deny, &mut denied, skip_invalid_deny.then_some(&mut skipped))?;
         }
         let mut allowed = Ranges::default();
         if let Some(allow) = allow {
