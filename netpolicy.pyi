@@ -27,10 +27,10 @@ class Policy:
         *,
         skip_invalid_deny: bool = False,
     ) -> Self: ...
-    def render_excluding(self, allowlist: NetworkItem | Iterable[NetworkItem] = ()) -> str:
+    def render_excluding(self, allowlist: NetworkItem | Iterable[NetworkItem] = ()) -> bytes:
         """
-        Returns the policy as a comma-separated block list with the given allowed IPs and networks
-        removed. Allowed networks that do not overlap the policy leave the result unchanged.
+        Returns the policy as a comma-separated block list in ASCII bytes, with the given allowed IPs and
+        networks removed. Allowed networks that do not overlap the policy leave the result unchanged.
         """
 
     @property

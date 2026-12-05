@@ -13,7 +13,7 @@ from reference import INVALID_ITEMS, dense_dataset, ipaddress_error, reference_p
 
 def test_skip_invalid_deny_in_comma_separated_string() -> None:
     policy = Policy(deny="1.2.3.4,nope,,5.6.7.8/33,10.0.0.0/24", skip_invalid_deny=True)
-    assert policy.render_excluding() == "1.2.3.4,10.0.0.0/24"
+    assert policy.render_excluding().decode() == "1.2.3.4,10.0.0.0/24"
     assert policy.skipped == (
         ("nope", ipaddress_error("nope")),
         ("5.6.7.8/33", ipaddress_error("5.6.7.8/33")),
@@ -22,13 +22,13 @@ def test_skip_invalid_deny_in_comma_separated_string() -> None:
 
 def test_skip_invalid_deny_keeps_entries_as_given() -> None:
     policy = Policy(deny=[("9.9.9.0", 24), ("1.1.1.1", 99), "1.2.3.999", "1.2.3.4"], skip_invalid_deny=True)
-    assert policy.render_excluding() == "1.2.3.4,9.9.9.0/24"
+    assert policy.render_excluding().decode() == "1.2.3.4,9.9.9.0/24"
     assert policy.skipped == (
         (("1.1.1.1", 99), ipaddress_error(("1.1.1.1", 99))),
         ("1.2.3.999", ipaddress_error("1.2.3.999")),
     )
     single = Policy(deny=("1.1.1.1", 99), skip_invalid_deny=True)
-    assert single.render_excluding() == ""
+    assert single.render_excluding().decode() == ""
     assert single.skipped == ((("1.1.1.1", 99), ipaddress_error(("1.1.1.1", 99))),)
 
 
@@ -40,7 +40,7 @@ def test_skip_invalid_deny_skips_nothing_else() -> None:
         Policy(deny=[("1.2.3.4",)], skip_invalid_deny=True)
     policy = Policy(deny=["1.2.3.4"], skip_invalid_deny=True)
     with pytest.raises(ValueError, match="does not appear to be"):
-        policy.render_excluding(["nope"])
+        policy.render_excluding(["nope"]).decode()
 
 
 @pytest.mark.parametrize("seed", range(300))
@@ -54,10 +54,10 @@ def test_skip_invalid_deny_matches_reference_without_invalid_entries(seed: int) 
     policy = Policy(deny=deny_items, allow=[*allow], skip_invalid_deny=True)
     assert policy.skipped == tuple((item, ipaddress_error(item)) for item in deny_items if item in invalid)
     for allowed in allowlists:
-        assert policy.render_excluding(allowed) == reference_policy(valid, [*allow, *allowed])
+        assert policy.render_excluding(allowed).decode() == reference_policy(valid, [*allow, *allowed])
 
 
 def test_skip_invalid_deny_in_comma_separated_list_item() -> None:
     policy = Policy(deny=["1.2.3.4,nope", "10.0.0.0/8,", "5.6.7.8/33"], skip_invalid_deny=True)
-    assert policy.render_excluding() == "1.2.3.4,10.0.0.0/8"
+    assert policy.render_excluding().decode() == "1.2.3.4,10.0.0.0/8"
     assert policy.skipped == (("nope", ipaddress_error("nope")), ("5.6.7.8/33", ipaddress_error("5.6.7.8/33")))

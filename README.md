@@ -11,10 +11,10 @@ policy = Policy(
     deny=["1.2.3.4", "5.6.7.8", ("9.9.9.0", 24)],
     allow=[("9.9.9.5", 32)],
 )
-policy.render_excluding(["5.6.7.8", "10.0.0.0/24"])  # more networks to allow
+policy.render_excluding(["5.6.7.8", "10.0.0.0/24"])  # more networks to allow, b"1.2.3.4,9.9.9.0/30,..."
 ```
 
-Build `Policy` once and keep it for as long as its input stays the same. `render_excluding()` returns the comma-separated block list with the additional allowed networks removed. If none of them overlap the policy, the result is unchanged.
+Build `Policy` once and keep it for as long as its input stays the same. `render_excluding()` returns the comma-separated block list as ASCII bytes, with the additional allowed networks removed. Call `.decode()` on it if you need a `str`. If none of them overlap the policy, the result is unchanged.
 
 ## Invalid deny entries
 

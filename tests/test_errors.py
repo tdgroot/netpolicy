@@ -27,7 +27,7 @@ def test_invalid_input_raises_ipaddress_error(deny, allow) -> None:
 
 def test_invalid_allowed_ip_raises_ipaddress_error() -> None:
     with pytest.raises(ValueError, match="does not appear to be an IPv4 or IPv6 network"):
-        Policy(deny=["1.2.3.4"]).render_excluding(["1.2.3.999"])
+        Policy(deny=["1.2.3.4"]).render_excluding(["1.2.3.999"]).decode()
 
 
 def test_network_items_must_be_strings_or_pairs() -> None:

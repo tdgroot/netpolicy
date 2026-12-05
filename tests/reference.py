@@ -109,7 +109,7 @@ def reference_range(ip: str) -> tuple[int, int, int]:
 
 
 def policy_range(ip: str) -> tuple[int, int, int]:
-    rendered = Policy(deny=[ip]).render_excluding()
+    rendered = Policy(deny=[ip]).render_excluding().decode()
     network = ipaddress.ip_network(rendered, strict=False)
     return network.version, int(network.network_address), int(network.broadcast_address)
 

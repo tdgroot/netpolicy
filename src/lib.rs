@@ -5,7 +5,7 @@
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
-use pyo3::types::{PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 
 mod addr;
 mod ranges;
@@ -213,7 +213,7 @@ struct Policy {
     /// The denied addresses without the allowed ones, as sorted ranges that do not touch
     v4: Merged<u32>,
     v6: Merged<u128>,
-    formatted: Py<PyString>,
+    formatted: Py<PyBytes>,
     /// Where the networks of each range start in `formatted`, IPv4 ranges first
     offsets: Vec<u32>,
     skipped: Py<PyTuple>,
@@ -245,24 +245,23 @@ impl Policy {
             let rendered = render(&v4, &v6);
             (v4, v6, rendered)
         });
-        let text = std::str::from_utf8(&rendered.text).expect("rendered networks are ASCII");
         Ok(Policy {
             v4,
             v6,
-            formatted: PyString::new(py, text).unbind(),
+            formatted: PyBytes::new(py, &rendered.text).unbind(),
             offsets: rendered.offsets,
             skipped: PyTuple::new(py, skipped)?.unbind(),
         })
     }
 
-    /// Returns the policy as a comma-separated block list with the given allowed IPs and networks removed.
-    /// Allowed networks that do not overlap the policy leave the result unchanged.
+    /// Returns the policy as a comma-separated block list in ASCII bytes, with the given allowed IPs and networks
+    /// removed. Allowed networks that do not overlap the policy leave the result unchanged.
     #[pyo3(signature = (allowlist=None))]
     fn render_excluding(
         &self,
         py: Python<'_>,
         allowlist: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Py<PyString>> {
+    ) -> PyResult<Py<PyBytes>> {
         let mut allowed = Ranges::default();
         if let Some(allowlist) = allowlist {
             parse_networks(py, allowlist, &mut allowed, None)?;
@@ -274,10 +273,22 @@ impl Policy {
         // the numeric order, so the rendered policy is patched instead of rendered again
         let mut replacements = carve_touched(&self.v4, allowed.v4, 0);
         replacements.extend(carve_touched(&self.v6, allowed.v6, self.v4.len()));
-        let text = self.formatted.bind(py).to_str()?;
-        let formatted = splice(text.as_bytes(), &self.offsets, &replacements).join(&b","[..]);
-        let formatted = std::str::from_utf8(&formatted).expect("rendered networks are ASCII");
-        Ok(PyString::new(py, formatted).unbind())
+        let pieces = splice(self.formatted.bind(py).as_bytes(), &self.offsets, &replacements);
+        let length = pieces.iter().map(|piece| piece.len()).sum::<usize>() + pieces.len().saturating_sub(1);
+        // Joined straight into the new bytes object, so the result is copied once
+        let formatted = PyBytes::new_with(py, length, |buffer| {
+            let mut at = 0;
+            for (index, piece) in pieces.iter().enumerate() {
+                if index > 0 {
+                    buffer[at] = b',';
+                    at += 1;
+                }
+                buffer[at..at + piece.len()].copy_from_slice(piece);
+                at += piece.len();
+            }
+            Ok(())
+        })?;
+        Ok(formatted.unbind())
     }
 
     /// The number of stored ranges, before they are summarized into networks.

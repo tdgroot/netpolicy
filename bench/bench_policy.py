@@ -87,7 +87,8 @@ def main() -> None:
             Policy(deny=joined, allow=allow).render_excluding(overlapping),
         ]
         for output in outputs:
-            print(len(output), hashlib.sha256(output.encode()).hexdigest()[:16])
+            data = output if isinstance(output, bytes) else output.encode()
+            print(len(data), hashlib.sha256(data).hexdigest()[:16])
         return
 
     cases = [
